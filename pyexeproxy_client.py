@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""
+pyexeproxy_client.py - client for pyexeproxy.py.
+
+Actions are executed in the order they appear on the command line, e.g.:
+
+    python pyexeproxy_client.py 127.0.0.1:9000 --daemon mysess --zip mypkg.zip \
+        --module helpers.py --script main.py -i
+
+    python pyexeproxy_client.py --list                               # default 127.0.0.1:9000
+    python pyexeproxy_client.py --attach mysess -c "print(result)"
+    python pyexeproxy_client.py --attach mysess --no-daemon          # stop on disconnect
+
+With no actions, an interactive REPL is started.
+"""
+
+import argparse
+import base64
+import json
+import os
+import shlex
+import socket
+import struct
+import sys
+import time
+import tokenize
+import uuid
+
+HEADER = struct.Struct(">I")
+TOKEN_ENV = "PYEXEPROXY_TOKEN"
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 9000  # keep in sync with pyexeproxy.DEFAULT_PORT
+# Handled by the server itself (no worker_exit can terminate their wait).
+SERVER_COMMANDS = {"daemon", "list", "attach", "kill"}
+
+
+class ProxyError(Exception):
+    pass
+
+
+def _b64(data):
+    return base64.b64encode(data).decode("ascii")
+
+
+class ProxyClient:
+    def __init__(self, host, port, token=None, connect_timeout=10.0):
+        self.sock = socket.create_connection((host, port), timeout=connect_timeout)
+        # Short timeout keeps Ctrl+C responsive (blocking recv is not interruptible on Windows).
+        self.sock.settimeout(0.2)
+        self._buf = bytearray()
+        if token:
+            self._send({"type": "auth", "token": token})
+        hello = self._recv()
+        if hello.get("type") != "hello":
+            raise ProxyError(hello.get("error") or f"unexpected greeting: {hello}")
+        self.session = hello.get("session")
+
+    # --- transport ----------------------------------------------------------
+    def _send(self, msg):
+        payload = json.dumps(msg, separators=(",", ":")).encode("utf-8")
+        self.sock.settimeout(None)
+        try:
+            self.sock.sendall(HEADER.pack(len(payload)) + payload)
+        finally:
+            self.sock.settimeout(0.2)
+
+    def _recv(self):
+        # Frames are only consumed once complete, so an interrupt never loses data.
+        while True:
+            if len(self._buf) >= HEADER.size:
+                (size,) = HEADER.unpack_from(self._buf)
+                end = HEADER.size + size
+                if len(self._buf) >= end:
+                    payload = bytes(self._buf[HEADER.size:end])
+                    del self._buf[:end]
+                    return json.loads(payload.decode("utf-8"))
+            try:
+                chunk = self.sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not chunk:
+                raise ConnectionError("connection closed by proxy")
+            self._buf += chunk
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    # --- message handling ---------------------------------------------------
+    def request(self, msg):
+        """Send a command and wait for its result, streaming output and serving stdin meanwhile."""
+        mid = uuid.uuid4().hex
+        self._send(dict(msg, id=mid))
+        while True:
+            try:
+                reply = self._recv()
+            except KeyboardInterrupt:
+                self._send({"type": "interrupt"})
+                continue
+            kind = reply.get("type")
+            if kind == "result" and reply.get("id") == mid:
+                return reply
+            self._dispatch(reply)
+            if kind == "worker_exit" and msg.get("type") not in SERVER_COMMANDS:
+                return {"ok": False, "error": f"worker exited with code {reply.get('code')}"}
+
+    def _dispatch(self, msg):
+        kind = msg.get("type")
+        if kind == "output":
+            stream = sys.stderr if msg.get("stream") == "stderr" else sys.stdout
+            stream.write(msg.get("data", ""))
+            stream.flush()
+        elif kind == "input_request":
+            self._answer_input(msg)
+        elif kind == "result":
+            if not msg.get("ok"):
+                _note(f"an earlier command failed: {msg.get('error')}")
+        elif kind == "notice":
+            _note(msg.get("message"))
+        elif kind == "worker_exit":
+            _note(f"worker {msg.get('session')} exited with code {msg.get('code')}")
+        elif kind == "error":
+            _note(f"error: {msg.get('error')}")
+
+    def _answer_input(self, msg):
+        sys.stdout.flush()
+        try:
+            line = input(msg.get("prompt") or "")
+        except EOFError:
+            self._send({"type": "stdin", "eof": True})
+        except KeyboardInterrupt:
+            self._send({"type": "interrupt"})
+        else:
+            self._send({"type": "stdin", "data": line + "\n"})
+
+    # --- commands -----------------------------------------------------------
+    def load_zip(self, path, name=None):
+        with open(path, "rb") as f:
+            data = f.read()
+        return self.request({"type": "load_zip", "name": name or os.path.basename(path), "data": _b64(data)})
+
+    def load_module(self, path, name=None):
+        with open(path, "rb") as f:
+            data = f.read()
+        return self.request({"type": "load_module", "name": name,
+                             "filename": os.path.basename(path), "data": _b64(data)})
+
+    def load(self, path, name=None):
+        if path.lower().endswith(".zip"):
+            return self.load_zip(path, name)
+        return self.load_module(path, name)
+
+    def run_code(self, source, filename="<string>", fresh=False):
+        return self.request({"type": "exec", "source": source, "filename": filename, "fresh": fresh})
+
+    def run_script(self, path, fresh=False):
+        if path == "-":
+            return self.run_code(sys.stdin.read(), "<stdin>", fresh)
+        with tokenize.open(path) as f:  # honours PEP 263 encoding cookies
+            source = f.read()
+        return self.run_code(source, path, fresh)
+
+    def reset(self):
+        return self.run_code("", "<reset>", fresh=True)
+
+    def repl_line(self, line):
+        return self.request({"type": "repl", "source": line})
+
+    def set_daemon(self, enable=True, name=None):
+        return self.request({"type": "daemon", "enable": enable, "name": name or None})
+
+    def list_daemons(self):
+        return self.request({"type": "list"})
+
+    def attach(self, name, force=False):
+        return self.request({"type": "attach", "name": name, "force": force})
+
+    def kill(self, name):
+        return self.request({"type": "kill", "name": name})
+
+    # --- interactive --------------------------------------------------------
+    def repl(self):
+        _note(f"connected to {self.session}. Type %help for proxy commands, Ctrl+Z/Ctrl+D to quit.")
+        more = False
+        while True:
+            try:
+                line = input("... " if more else ">>> ")
+            except EOFError:
+                print()
+                return
+            except KeyboardInterrupt:
+                print("\nKeyboardInterrupt")
+                if more:
+                    self.request({"type": "repl", "reset": True})
+                    more = False
+                continue
+            if not more and line.lstrip().startswith("%"):
+                if self._meta(line.strip()[1:]) == "quit":
+                    return
+                continue
+            res = self.repl_line(line)
+            more = bool(res.get("more"))
+            if not res.get("ok") and res.get("error"):
+                _note(res["error"])
+
+    def _meta(self, line):
+        try:
+            argv = shlex.split(line, posix=(os.name != "nt"))
+        except ValueError as e:
+            _note(str(e))
+            return None
+        if not argv:
+            return None
+        cmd, args = argv[0], argv[1:]
+        try:
+            if cmd in ("quit", "exit"):
+                return "quit"
+            if cmd == "help":
+                print(REPL_HELP)
+            elif cmd == "list":
+                report("list", self.list_daemons())
+            elif cmd == "daemon":
+                report("daemon", self.set_daemon(True, args[0] if args else None))
+            elif cmd == "nodaemon":
+                report("no_daemon", self.set_daemon(False))
+            elif cmd == "attach" and args:
+                res = self.attach(args[0], force="force" in args[1:])
+                if res.get("ok"):
+                    self.session = args[0]
+                report("attach", res)
+            elif cmd == "kill" and args:
+                report("kill", self.kill(args[0]))
+            elif cmd == "load" and args:
+                report("load", self.load(args[0], args[1] if len(args) > 1 else None))
+            elif cmd == "run" and args:
+                report("script", self.run_script(args[0]))
+            elif cmd == "reset":
+                report("reset", self.reset())
+            else:
+                _note(f"unknown or incomplete command: %{line}  (see %help)")
+        except OSError as e:
+            _note(str(e))
+        return None
+
+
+REPL_HELP = """Proxy commands (at the primary prompt):
+  %list                  list daemons
+  %daemon [NAME]         enable daemon mode (survives disconnect)
+  %nodaemon              disable daemon mode
+  %attach NAME [force]   attach to a daemon (current worker is closed unless it is a daemon)
+  %kill NAME             kill a daemon
+  %load PATH [NAME]      load a .zip package or .py module into memory
+  %run PATH              run a local script file remotely
+  %reset                 clear the __main__ namespace
+  %quit                  disconnect"""
+
+
+def _note(text):
+    sys.stdout.flush()
+    sys.stderr.write(f"[pyexeproxy] {text}\n")
+    sys.stderr.flush()
+
+
+def report(action, res):
+    """Print a short summary of a result; return True if it succeeded."""
+    if not res.get("ok"):
+        _note(f"{action} failed: {res.get('error')}")
+        return False
+    if action == "load":
+        _note("loaded: " + ", ".join(res.get("modules", [])))
+    elif action == "daemon":
+        _note(f"daemon mode enabled: {res.get('name')}")
+    elif action == "no_daemon":
+        _note("daemon mode disabled")
+    elif action == "attach":
+        _note(f"attached to {res.get('name')} (pid {res.get('pid', '?')})")
+    elif action == "kill":
+        _note("killed")
+    elif action == "list":
+        daemons = res.get("daemons", [])
+        if not daemons:
+            print("(no daemons running)")
+        for d in daemons:
+            started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(d.get("started", 0)))
+            state = "attached" if d.get("attached") else "detached"
+            print(f"{d['name']:<32} pid={d.get('pid'):<8} {state:<9} started {started}")
+    exit_code = res.get("exit_code")
+    if isinstance(exit_code, int) and exit_code != 0:
+        _note(f"{action} exited with code {exit_code}")
+        return False
+    return True
+
+
+class _Ordered(argparse.Action):
+    """Record actions in command-line order."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        steps = getattr(namespace, "steps", None) or []
+        steps.append((self.dest, values))
+        namespace.steps = steps
+
+
+def _split_name(value):
+    """'path=name' -> (path, name); plain 'path' -> (path, None)."""
+    path, sep, name = value.rpartition("=")
+    if sep and name and all(p.isidentifier() for p in name.split(".")):
+        return path, name
+    return value, None
+
+
+def parse_target(target):
+    """Accept HOST:PORT, HOST, PORT, or None."""
+    if not target:
+        return DEFAULT_HOST, DEFAULT_PORT
+    if target.isdigit():
+        return DEFAULT_HOST, int(target)
+    host, sep, port = target.rpartition(":")
+    if not sep or not port.isdigit():
+        host, port = target, DEFAULT_PORT
+    return host.strip("[]") or DEFAULT_HOST, int(port)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Client for the pyexeproxy remote Python execution proxy. "
+                    "Actions run in command-line order.")
+    parser.add_argument("target", nargs="?",
+                        help=f"HOST:PORT, HOST or PORT (default: {DEFAULT_HOST}:{DEFAULT_PORT})")
+    parser.add_argument("--token", default=os.environ.get(TOKEN_ENV),
+                        help=f"shared secret (default: ${TOKEN_ENV})")
+    parser.add_argument("--force", action="store_true", help="with --attach: take over an attached daemon")
+    parser.add_argument("-i", "--interactive", action="store_true",
+                        help="start a REPL after running the actions")
+    parser.set_defaults(steps=None)
+    act = parser.add_argument_group("actions (executed in order)")
+    act.add_argument("--attach", metavar="NAME", action=_Ordered, help="attach to an existing daemon")
+    act.add_argument("--daemon", metavar="NAME", nargs="?", const="", action=_Ordered,
+                     help="enable daemon mode (name optional, auto-assigned if omitted)")
+    act.add_argument("--no-daemon", nargs=0, action=_Ordered, help="disable daemon mode")
+    act.add_argument("--zip", metavar="PATH[=NAME]", action=_Ordered, help="load a zip package into memory")
+    act.add_argument("--module", metavar="PATH[=NAME]", action=_Ordered,
+                     help="load a .py file as an importable module (name defaults to file stem)")
+    act.add_argument("--script", metavar="PATH", action=_Ordered, help="run a script file as __main__ ('-' = stdin)")
+    act.add_argument("-c", "--code", metavar="TEXT", action=_Ordered, help="run source text as __main__")
+    act.add_argument("--reset", nargs=0, action=_Ordered, help="clear the __main__ namespace")
+    act.add_argument("--list", nargs=0, action=_Ordered, help="list running daemons")
+    act.add_argument("--kill", metavar="NAME", action=_Ordered, help="kill a daemon")
+    args = parser.parse_args()
+
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
+
+    host, port = parse_target(args.target)
+    try:
+        client = ProxyClient(host, port, args.token)
+    except (OSError, ProxyError) as e:
+        _note(f"cannot connect to {host}:{port}: {e}")
+        return 2
+
+    steps = args.steps or []
+    try:
+        for action, value in steps:
+            if action == "attach":
+                res = client.attach(value, args.force)
+                if res.get("ok"):
+                    client.session = value
+            elif action == "daemon":
+                res = client.set_daemon(True, value)
+            elif action == "no_daemon":
+                res = client.set_daemon(False)
+            elif action in ("zip", "module"):
+                path, name = _split_name(value)
+                res = client.load_zip(path, name) if action == "zip" else client.load_module(path, name)
+                action = "load"
+            elif action == "script":
+                res = client.run_script(value)
+            elif action == "code":
+                res = client.run_code(value)
+            elif action == "reset":
+                res = client.reset()
+            elif action == "list":
+                res = client.list_daemons()
+            elif action == "kill":
+                res = client.kill(value)
+            else:
+                continue
+            if not report(action, res):
+                return 1
+        if args.interactive or not steps:
+            client.repl()
+        return 0
+    except (OSError, ConnectionError) as e:
+        _note(str(e))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,124 @@
+# Python Execution Proxy
+
+`pyexeproxy.py` is a TCP server. For each connection it starts a child Python process (a worker) that:
+- loads `.zip` packages and `.py` modules **in memory only**, so the session can import them;
+- runs scripts in a persistent `__main__` namespace and streams stdout/stderr back to the client;
+- asks the client for stdin when the script calls `input()` or `sys.stdin.read*()`, and accepts Ctrl+C as an interrupt;
+- can run in **daemon mode**, so it keeps running after the client disconnects and can be attached again by name.
+
+> **Security:** the server runs any code that clients send. By default it listens only on `127.0.0.1`. If you bind it to another interface, set `--token` (or `PYEXEPROXY_TOKEN`) and use it only on trusted networks.
+
+## Server
+
+```
+python pyexeproxy.py [PORT] [--host 127.0.0.1] [--token SECRET] [--workdir DIR] [-v]
+```
+
+The default port is **9000**. The client uses the same default, so it connects to `127.0.0.1:9000` when you don't give a target. The target can be `HOST:PORT`, `HOST`, or `PORT`.
+
+### Internal `--worker` mode
+
+The server re-launches itself as `python pyexeproxy.py --worker` to create the child process for each connection (or daemon). This is an internal mode — don't run it by hand.
+
+In worker mode the process:
+- reads commands from the server over its **stdin pipe** and writes results/output back over its **stdout pipe**, using the same length-prefixed JSON frames as the TCP protocol;
+- moves those pipes to private file descriptors and points fd 0 to `/dev/null` and fd 1 to stderr, so output from C extensions or subprocesses can't corrupt the protocol stream (anything written to fd 1/2 is forwarded to the client as `stderr` output);
+- replaces `sys.stdout`/`sys.stderr`/`sys.stdin` with proxies that stream output to the client and request input from it;
+- installs the in-memory importer that serves packages loaded with `load_zip`/`load_module`;
+- exits automatically when the server closes the pipe (e.g. the server process dies).
+
+## Client
+
+The client runs actions in the order you give them. If you give no actions, it starts a REPL.
+
+```
+# load packages, run a script, and keep the worker alive as daemon "job1"
+python pyexeproxy_client.py --daemon job1 --zip mypkg.zip --module helpers.py=helpers --script main.py
+
+python pyexeproxy_client.py myhost:9100 --list             # explicit host and port
+python pyexeproxy_client.py --list                         # list daemons
+python pyexeproxy_client.py --attach job1 -c "print(x)"    # reuse the daemon's modules and globals
+python pyexeproxy_client.py --attach job1 -i               # interactive REPL in the daemon
+python pyexeproxy_client.py --attach job1 --force          # take over from another attached client
+python pyexeproxy_client.py --attach job1 --no-daemon      # worker stops when this client disconnects
+python pyexeproxy_client.py --kill job1
+```
+
+Other options: `--reset` clears `__main__`, `--script -` reads the script from stdin, and `--token` sends the shared secret.
+
+### Interactive mode
+
+The client starts a REPL when you pass `-i`/`--interactive`, or when you give no actions:
+
+```
+python pyexeproxy_client.py                                      # REPL in a new worker
+python pyexeproxy_client.py --attach job1 -i                     # REPL inside an existing daemon
+python pyexeproxy_client.py --zip pkg.zip --script main.py -i    # run actions first, then REPL
+```
+
+- **Prompt:** `>>>` / `...` work like the normal Python console, including multi-line blocks. Each line runs in the same `__main__` namespace as your scripts, so their variables and functions stay available.
+- **Output:** remote stdout and stderr are streamed to your terminal while the code runs.
+- **Input:** when remote code calls `input()` or reads `sys.stdin`, the client asks you for input locally and sends it back. Ctrl+Z (Windows) or Ctrl+D sends end-of-input. This also works without `-i`, for example in a script run with `--script`.
+- **Ctrl+C:** interrupts the remote code that is running. At a `...` prompt it discards the unfinished block.
+- **Leaving:** Ctrl+Z (Windows) / Ctrl+D or `%quit` disconnects. A daemon keeps running; a non-daemon worker is closed.
+
+Proxy commands at the `>>>` prompt (`%help` lists them):
+
+| Command | Action |
+|---|---|
+| `%load PATH [NAME]` | Load a `.zip` package or `.py` module into memory |
+| `%run PATH` | Run a local script remotely |
+| `%daemon [NAME]` / `%nodaemon` | Turn daemon mode on or off |
+| `%attach NAME [force]` | Switch to another daemon |
+| `%list` / `%kill NAME` | List daemons or kill one |
+| `%reset` | Clear `__main__` |
+| `%quit` | Disconnect |
+
+Example session:
+
+```
+>>> %load mypkg.zip
+[pyexeproxy] loaded: mypkg, mypkg.core
+>>> import mypkg
+>>> for i in range(2):
+...     print(mypkg.greet(i))
+...
+hello 0
+hello 1
+>>> name = input("name? ")
+name? bob
+>>> %daemon job1
+[pyexeproxy] daemon mode enabled: job1
+>>> %quit
+```
+
+## Behaviour notes
+- When a non-daemon worker's client disconnects, the server kills the worker.
+- When a client attaches to a daemon, the server closes the worker it started for that connection (unless that worker is also a daemon).
+- While a daemon has no client attached, the server buffers its output (up to 10000 messages) and sends it to the next client that attaches.
+- `sys.exit()` in a script ends only that script, not the worker. If the worker process itself exits, the server starts a new one when the next command arrives.
+- If you load a module again, the new version replaces the old one and is used on the next `import`.
+
+## Protocol
+
+Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binary payloads are sent as base64.
+
+| Client → server | Fields |
+|---|---|
+| `auth` | `token` (first message, only if the server uses a token) |
+| `load_zip` | `id`, `name`, `data` (b64) |
+| `load_module` | `id`, `name`, `filename`, `data` (b64) |
+| `exec` | `id`, `source`, `filename`, `fresh` |
+| `repl` | `id`, `source` (one line) or `reset` |
+| `stdin` | `data` or `eof: true` |
+| `interrupt` | – |
+| `daemon` | `id`, `enable`, `name` |
+| `list` / `attach` / `kill` | `id`, (`name`, `force`) |
+
+| Server → client | Fields |
+|---|---|
+| `hello` | `session`, `pid` |
+| `result` | `id`, `ok`, `error`, plus `modules` / `more` / `exit_code` / `name` / `daemons` |
+| `output` | `id`, `stream` (`stdout`/`stderr`), `data` |
+| `input_request` | `id` |
+| `notice`, `worker_exit`, `error` | info |

@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""
+pyexeproxy.py - remote Python execution proxy server.
+
+Every TCP connection gets its own child Python process (a "worker"). Clients can
+load packages (zip archives or single .py files) into the worker's memory, run
+scripts in a persistent ``__main__`` namespace, feed stdin interactively, and
+switch the worker into daemon (detached) mode so that it survives disconnects
+and can be re-attached later by name.
+
+WARNING: this server executes arbitrary code sent by clients. Keep it bound to
+localhost, or use --token and only expose it on trusted networks.
+
+Wire protocol: every message is a 4-byte big-endian length followed by a UTF-8
+encoded JSON object. See README.md for the message types.
+
+Usage:
+    python pyexeproxy.py [PORT] [--host 127.0.0.1] [--token SECRET] [--workdir DIR]
+"""
+
+import argparse
+import base64
+import builtins
+import code
+import codecs
+import collections
+import hmac
+import importlib
+import importlib.abc
+import importlib.machinery
+import importlib.util
+import io
+import itertools
+import json
+import linecache
+import logging
+import os
+import queue
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import types
+import uuid
+import zipfile
+
+HEADER = struct.Struct(">I")
+MAX_FRAME = 512 * 1024 * 1024
+BACKLOG_LIMIT = 10000
+MAX_NAME_LEN = 128
+DEFAULT_PORT = 9000
+THIS_FILE = os.path.abspath(__file__)
+TOKEN_ENV = "PYEXEPROXY_TOKEN"
+
+# Commands handled by the server itself; everything else is forwarded to the worker.
+SERVER_COMMANDS = {"daemon", "list", "attach", "kill"}
+
+log = logging.getLogger("pyexeproxy")
+
+
+def encode_frame(obj):
+    payload = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+    if len(payload) > MAX_FRAME:
+        raise ValueError("message too large")
+    return HEADER.pack(len(payload)) + payload
+
+
+def read_frame(f):
+    """Read one message from a buffered binary stream. Returns None on EOF."""
+    header = f.read(HEADER.size)
+    if len(header) < HEADER.size:
+        return None
+    (size,) = HEADER.unpack(header)
+    if size > MAX_FRAME:
+        raise ValueError(f"frame too large: {size} bytes")
+    payload = f.read(size)
+    if len(payload) < size:
+        return None
+    msg = json.loads(payload.decode("utf-8"))
+    if not isinstance(msg, dict):
+        raise ValueError("message must be a JSON object")
+    return msg
+
+
+# =============================================================================
+# Worker (child process) side
+# =============================================================================
+
+def _register_source(filename, source):
+    """Make in-memory source visible to linecache (tracebacks, inspect)."""
+    lines = source.splitlines(True)
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    # mtime None => linecache.checkcache() never evicts the entry
+    linecache.cache[filename] = (len(source), None, lines, filename)
+
+
+class MemoryImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
+    """Meta path finder + loader serving modules that only exist in memory."""
+
+    def __init__(self):
+        self.modules = {}  # fullname -> (code, filename, is_package, source)
+        self.files = {}    # virtual path -> bytes, for loader.get_data()
+
+    # --- finder -------------------------------------------------------------
+    def find_spec(self, fullname, path=None, target=None):
+        entry = self.modules.get(fullname)
+        if entry is None:
+            return None
+        _, filename, is_pkg, _ = entry
+        spec = importlib.machinery.ModuleSpec(
+            fullname, self, origin=filename, is_package=is_pkg)
+        if is_pkg:
+            spec.submodule_search_locations = [filename.rsplit("/", 1)[0]]
+        spec.has_location = True
+        return spec
+
+    # --- loader -------------------------------------------------------------
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        exec(self.get_code(module.__name__), module.__dict__)
+
+    def _entry(self, fullname):
+        try:
+            return self.modules[fullname]
+        except KeyError:
+            raise ImportError(f"no in-memory module {fullname!r}", name=fullname) from None
+
+    def get_code(self, fullname):
+        return self._entry(fullname)[0]
+
+    def get_source(self, fullname):
+        return self._entry(fullname)[3]
+
+    def is_package(self, fullname):
+        return self._entry(fullname)[2]
+
+    def get_filename(self, fullname):
+        return self._entry(fullname)[1]
+
+    def get_data(self, path):
+        try:
+            return self.files[path.replace("\\", "/")]
+        except KeyError:
+            raise FileNotFoundError(path) from None
+
+    # --- registration -------------------------------------------------------
+    def install(self, sources, files=None):
+        """sources: {fullname: (source_bytes, virtual_filename, is_package)}"""
+        compiled = {}
+        for name, (raw, filename, is_pkg) in sources.items():
+            source = importlib.util.decode_source(raw)
+            code_obj = compile(source, filename, "exec", dont_inherit=True)
+            compiled[name] = (code_obj, filename, is_pkg, source)
+        # Everything compiled successfully: commit atomically.
+        self.files.update(files or {})
+        for name, entry in compiled.items():
+            self.modules[name] = entry
+            _register_source(entry[1], entry[3])
+            sys.modules.pop(name, None)  # force re-import of replaced modules
+        importlib.invalidate_caches()
+        return sorted(compiled)
+
+    def add_zip(self, label, data):
+        base = f"mem://{label}"
+        sources, files = {}, {}
+        with zipfile.ZipFile(io.BytesIO(data)) as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                path = info.filename.replace("\\", "/").lstrip("/")
+                content = zf.read(info)
+                vpath = f"{base}/{path}"
+                files[vpath] = content
+                if not path.endswith(".py"):
+                    continue
+                parts = path[:-3].split("/")
+                is_pkg = parts[-1] == "__init__"
+                if is_pkg:
+                    parts = parts[:-1]
+                if not parts or not all(p.isidentifier() for p in parts):
+                    continue
+                sources[".".join(parts)] = (content, vpath, is_pkg)
+        # Directories without __init__.py become (empty) packages.
+        for name in list(sources):
+            parts = name.split(".")
+            for i in range(1, len(parts)):
+                parent = ".".join(parts[:i])
+                if parent not in sources:
+                    sources[parent] = (b"", f"{base}/{'/'.join(parts[:i])}/__init__.py", True)
+        if not sources:
+            raise ValueError("zip archive contains no Python modules")
+        return self.install(sources, files)
+
+    def add_module(self, name, data):
+        return self.install({name: (data, f"mem://{name.replace('.', '/')}.py", False)})
+
+
+class _OutStream(io.TextIOBase):
+    """sys.stdout / sys.stderr replacement that forwards writes to the client."""
+
+    def __init__(self, worker, name):
+        self._worker = worker
+        self._name = name
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    @property
+    def name(self):
+        return f"<{self._name}>"
+
+    def writable(self):
+        return True
+
+    def isatty(self):
+        return False
+
+    def write(self, s):
+        if not isinstance(s, str):
+            raise TypeError(f"write() argument must be str, not {type(s).__name__}")
+        if s:
+            self._worker.send({"type": "output", "id": self._worker.current_id,
+                               "stream": self._name, "data": s})
+        return len(s)
+
+
+class _InStream(io.TextIOBase):
+    """sys.stdin replacement that requests input from the remote client."""
+
+    def __init__(self, worker):
+        self._worker = worker
+        self._buf = ""
+        self._eof = False
+
+    @property
+    def encoding(self):
+        return "utf-8"
+
+    @property
+    def name(self):
+        return "<stdin>"
+
+    def readable(self):
+        return True
+
+    def isatty(self):
+        return False
+
+    def reset(self):
+        self._buf = ""
+        self._eof = False
+        while True:
+            try:
+                self._worker.stdin.get_nowait()
+            except queue.Empty:
+                break
+
+    def _fill(self):
+        if self._eof:
+            return False
+        self._worker.send({"type": "input_request", "id": self._worker.current_id})
+        item = self._worker.wait_stdin()
+        if item is None:
+            self._eof = True
+            return False
+        self._buf += item
+        return True
+
+    def readline(self, size=-1):
+        if size is None:
+            size = -1
+        while "\n" not in self._buf and (size < 0 or len(self._buf) < size):
+            if not self._fill():
+                break
+        end = self._buf.index("\n") + 1 if "\n" in self._buf else len(self._buf)
+        if size >= 0:
+            end = min(end, size)
+        line, self._buf = self._buf[:end], self._buf[end:]
+        return line
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            while self._fill():
+                pass
+            data, self._buf = self._buf, ""
+            return data
+        while len(self._buf) < size and self._fill():
+            pass
+        data, self._buf = self._buf[:size], self._buf[size:]
+        return data
+
+
+class Worker:
+    def __init__(self, proto_in, proto_out):
+        self._in = proto_in
+        self._out = proto_out
+        self._out_lock = threading.Lock()
+        self.commands = queue.Queue()
+        self.stdin = queue.Queue()
+        self.current_id = None
+        self.busy = False
+        self.importer = MemoryImporter()
+        sys.meta_path.insert(0, self.importer)
+        self.console = code.InteractiveConsole(filename="<console>")
+        self.reset_main()
+        sys.stdout = _OutStream(self, "stdout")
+        sys.stderr = _OutStream(self, "stderr")
+        sys.stdin = self.stdin_stream = _InStream(self)
+        self.handlers = {
+            "load_zip": self.cmd_load_zip,
+            "load_module": self.cmd_load_module,
+            "exec": self.cmd_exec,
+            "repl": self.cmd_repl,
+            "ping": lambda msg: {"ok": True},
+        }
+
+    def send(self, msg):
+        data = encode_frame(msg)
+        try:
+            with self._out_lock:
+                self._out.write(data)
+                self._out.flush()
+        except (OSError, ValueError):
+            os._exit(1)  # server is gone
+
+    def reset_main(self):
+        mod = types.ModuleType("__main__")
+        mod.__builtins__ = builtins
+        sys.modules["__main__"] = mod
+        self.main = mod
+        self.console.locals = mod.__dict__
+        self.console.resetbuffer()
+
+    def wait_stdin(self):
+        # Poll so that KeyboardInterrupt from interrupt_main() is delivered.
+        while True:
+            try:
+                return self.stdin.get(timeout=0.1)
+            except queue.Empty:
+                pass
+
+    def _next_command(self):
+        while True:
+            try:
+                return self.commands.get(timeout=0.2)
+            except queue.Empty:
+                pass
+
+    def _reader(self):
+        while True:
+            try:
+                msg = read_frame(self._in)
+            except (OSError, ValueError):
+                msg = None
+            if msg is None:
+                os._exit(0)  # server closed our pipe
+            kind = msg.get("type")
+            if kind == "stdin":
+                self.stdin.put(None if msg.get("eof") else str(msg.get("data", "")))
+            elif kind == "interrupt":
+                if self.busy:
+                    import _thread
+                    _thread.interrupt_main()
+            else:
+                self.commands.put(msg)
+
+    # --- command handlers ---------------------------------------------------
+    def cmd_load_zip(self, msg):
+        data = base64.b64decode(msg["data"])
+        modules = self.importer.add_zip(msg.get("name") or "archive.zip", data)
+        return {"ok": True, "modules": modules}
+
+    def cmd_load_module(self, msg):
+        filename = msg.get("filename") or "module.py"
+        name = msg.get("name") or os.path.splitext(os.path.basename(filename))[0]
+        if not all(p.isidentifier() for p in name.split(".")):
+            raise ValueError(f"invalid module name {name!r}")
+        modules = self.importer.add_module(name, base64.b64decode(msg["data"]))
+        return {"ok": True, "modules": modules}
+
+    def cmd_exec(self, msg):
+        if msg.get("fresh"):
+            self.reset_main()
+        source = msg.get("source", "")
+        filename = msg.get("filename") or "<script>"
+
+        def run():
+            ns = self.main.__dict__
+            if not filename.startswith("<"):
+                ns["__file__"] = filename
+            sys.argv = [filename]
+            _register_source(filename, source)
+            exec(compile(source, filename, "exec", dont_inherit=True), ns)
+
+        return self._run_user(run)
+
+    def cmd_repl(self, msg):
+        if msg.get("reset"):
+            self.console.resetbuffer()
+            return {"ok": True, "more": False}
+        result = {}
+
+        def run():
+            result["more"] = self.console.push(msg.get("source", ""))
+
+        res = self._run_user(run)
+        res["more"] = bool(result.get("more"))
+        return res
+
+    def _run_user(self, func):
+        try:
+            func()
+            return {"ok": True}
+        except SystemExit as e:
+            exit_code = e.code
+            if exit_code is not None and not isinstance(exit_code, int):
+                sys.stderr.write(f"{exit_code}\n")
+                exit_code = 1
+            return {"ok": True, "exit_code": exit_code}
+        except BaseException as e:
+            tb = e.__traceback__
+            while tb is not None and os.path.abspath(tb.tb_frame.f_code.co_filename) == THIS_FILE:
+                tb = tb.tb_next
+            sys.stderr.write("".join(traceback.format_exception(type(e), e, tb)))
+            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+
+    def dispatch(self, msg):
+        mid = msg.get("id")
+        handler = self.handlers.get(msg.get("type"))
+        self.current_id = mid
+        self.stdin_stream.reset()
+        self.busy = True
+        try:
+            if handler is None:
+                res = {"ok": False, "error": f"unknown command {msg.get('type')!r}"}
+            else:
+                res = handler(msg)
+        except KeyboardInterrupt:
+            res = {"ok": False, "error": "KeyboardInterrupt"}
+        except Exception as e:
+            res = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+        finally:
+            self.busy = False
+        self.send(dict(res, type="result", id=mid))
+        self.current_id = None
+
+    def serve(self):
+        threading.Thread(target=self._reader, name="proxy-reader", daemon=True).start()
+        self.send({"type": "ready", "pid": os.getpid()})
+        while True:
+            try:
+                self.dispatch(self._next_command())
+            except KeyboardInterrupt:
+                continue  # stray interrupt while idle
+
+
+def worker_main():
+    # Keep private copies of the protocol pipes, then point fd 0/1 elsewhere so
+    # that C extensions or subprocesses cannot corrupt the protocol stream.
+    in_fd, out_fd = os.dup(0), os.dup(1)
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.setmode(in_fd, os.O_BINARY)
+        msvcrt.setmode(out_fd, os.O_BINARY)
+    null_fd = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null_fd, 0)
+    os.close(null_fd)
+    os.dup2(2, 1)  # fd-level stdout goes to stderr, which the server forwards
+    Worker(os.fdopen(in_fd, "rb"), os.fdopen(out_fd, "wb")).serve()
+
+
+# =============================================================================
+# Server side
+# =============================================================================
+
+class Connection:
+    def __init__(self, sock, addr):
+        self.sock = sock
+        self.addr = addr
+        self.rfile = sock.makefile("rb")
+        self.closed = False
+        self._send_lock = threading.Lock()
+
+    def send(self, msg):
+        if self.closed:
+            return False
+        try:
+            data = encode_frame(msg)
+            with self._send_lock:
+                self.sock.sendall(data)
+            return True
+        except OSError:
+            self.closed = True
+            return False
+
+    def recv(self):
+        return read_frame(self.rfile)
+
+    def close(self):
+        self.closed = True
+        for closer in (lambda: self.sock.shutdown(socket.SHUT_RDWR), self.rfile.close, self.sock.close):
+            try:
+                closer()
+            except OSError:
+                pass
+
+
+class Session:
+    """A worker process plus routing of its messages to the attached client."""
+
+    _ids = itertools.count(1)
+
+    def __init__(self, server):
+        self.server = server
+        self.id = next(self._ids)
+        self.name = None
+        self.daemon = False
+        self.conn = None
+        self.alive = True
+        self.started = time.time()
+        self.lock = threading.RLock()
+        self._stdin_lock = threading.Lock()
+        self.backlog = collections.deque(maxlen=BACKLOG_LIMIT)
+
+        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+        env.pop(TOKEN_ENV, None)
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            kwargs["start_new_session"] = True
+        self.proc = subprocess.Popen(
+            [sys.executable, THIS_FILE, "--worker"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cwd=server.workdir, env=env, **kwargs)
+        threading.Thread(target=self._pump_messages, daemon=True).start()
+        threading.Thread(target=self._pump_stderr, daemon=True).start()
+        log.info("started worker pid=%s for %s", self.proc.pid, self.label)
+
+    @property
+    def label(self):
+        return self.name or f"session-{self.id}"
+
+    def send_to_worker(self, msg):
+        data = encode_frame(msg)
+        with self._stdin_lock:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+
+    def _route(self, msg):
+        with self.lock:
+            if self.conn is not None and self.conn.send(msg):
+                return
+            if self.daemon:
+                self.backlog.append(msg)
+
+    def attach(self, conn):
+        """Attach a connection and replay buffered output. Returns previous connection."""
+        with self.lock:
+            prev, self.conn = self.conn, conn
+            while self.backlog:
+                conn.send(self.backlog.popleft())
+            return prev
+
+    def detach(self, conn):
+        with self.lock:
+            if self.conn is conn:
+                self.conn = None
+
+    def terminate(self):
+        self.server.unregister(self)
+        if self.proc.poll() is None:
+            log.info("killing worker pid=%s (%s)", self.proc.pid, self.label)
+            try:
+                self.proc.kill()
+            except OSError:
+                pass
+
+    def _pump_messages(self):
+        while True:
+            try:
+                msg = read_frame(self.proc.stdout)
+            except (OSError, ValueError):
+                msg = None
+            if msg is None:
+                break
+            if msg.get("type") != "ready":
+                self._route(msg)
+        exit_code = self.proc.wait()
+        self.alive = False
+        self.server.unregister(self)
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        log.info("worker pid=%s (%s) exited with %s", self.proc.pid, self.label, exit_code)
+        self._route({"type": "worker_exit", "session": self.label, "code": exit_code})
+
+    def _pump_stderr(self):
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        while True:
+            try:
+                chunk = self.proc.stderr.read1(65536)
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            text = decoder.decode(chunk)
+            if text:
+                self._route({"type": "output", "id": None, "stream": "stderr", "data": text})
+
+
+def _reply(conn, mid, ok=True, **fields):
+    conn.send(dict(fields, type="result", id=mid, ok=ok))
+
+
+class ProxyServer:
+    def __init__(self, host, port, token=None, workdir=None):
+        self.host = host
+        self.port = port
+        self.token = token
+        self.workdir = workdir
+        self.daemons = {}
+        self.lock = threading.Lock()
+
+    # --- daemon registry ----------------------------------------------------
+    def register(self, session, name):
+        with self.lock:
+            other = self.daemons.get(name)
+            if other is not None and other is not session:
+                raise ValueError(f"daemon name {name!r} is already in use")
+            if session.name and self.daemons.get(session.name) is session:
+                del self.daemons[session.name]
+            self.daemons[name] = session
+            session.name = name
+            session.daemon = True
+
+    def unregister(self, session):
+        with self.lock:
+            if session.name and self.daemons.get(session.name) is session:
+                del self.daemons[session.name]
+            session.daemon = False
+
+    def find(self, name):
+        with self.lock:
+            return self.daemons.get(name)
+
+    def list_daemons(self):
+        with self.lock:
+            items = sorted(self.daemons.items())
+        return [{"name": name, "pid": s.proc.pid, "attached": s.conn is not None,
+                 "started": s.started} for name, s in items]
+
+    # --- connection handling ------------------------------------------------
+    def _authenticate(self, conn):
+        if not self.token:
+            return True
+        conn.sock.settimeout(30)
+        try:
+            msg = conn.recv()
+        except (OSError, ValueError):
+            msg = None
+        conn.sock.settimeout(None)
+        token = str((msg or {}).get("token", "")) if (msg or {}).get("type") == "auth" else ""
+        if hmac.compare_digest(token.encode(), self.token.encode()):
+            return True
+        conn.send({"type": "error", "error": "authentication failed"})
+        return False
+
+    def handle(self, sock, addr):
+        conn = Connection(sock, addr)
+        session = None
+        log.info("connection from %s:%s", *addr[:2])
+        try:
+            if not self._authenticate(conn):
+                log.warning("authentication failed from %s:%s", *addr[:2])
+                return
+            session = Session(self)
+            session.attach(conn)
+            conn.send({"type": "hello", "session": session.label, "pid": session.proc.pid})
+            while True:
+                msg = conn.recv()
+                if msg is None:
+                    break
+                session = self._handle_message(conn, session, msg)
+        except (OSError, ValueError) as e:
+            log.info("connection %s:%s error: %s", addr[0], addr[1], e)
+        finally:
+            if session is not None:
+                session.detach(conn)
+                if not session.daemon:
+                    session.terminate()
+                else:
+                    log.info("daemon %s detached", session.label)
+            conn.close()
+            log.info("connection from %s:%s closed", *addr[:2])
+
+    def _handle_message(self, conn, session, msg):
+        kind = msg.get("type")
+        mid = msg.get("id")
+
+        if kind == "daemon":
+            if msg.get("enable", True):
+                name = msg.get("name") or session.name or f"daemon-{uuid.uuid4().hex[:8]}"
+                if not isinstance(name, str) or len(name) > MAX_NAME_LEN:
+                    _reply(conn, mid, False, error="invalid daemon name")
+                    return session
+                try:
+                    self.register(session, name)
+                except ValueError as e:
+                    _reply(conn, mid, False, error=str(e))
+                    return session
+                log.info("daemon mode enabled: %s", name)
+                _reply(conn, mid, name=name)
+            else:
+                self.unregister(session)
+                _reply(conn, mid)
+            return session
+
+        if kind == "list":
+            _reply(conn, mid, daemons=self.list_daemons(), current=session.label)
+            return session
+
+        if kind == "attach":
+            return self._attach(conn, session, msg)
+
+        if kind == "kill":
+            target = self.find(msg.get("name"))
+            if target is None:
+                _reply(conn, mid, False, error=f"no daemon named {msg.get('name')!r}")
+            else:
+                target.terminate()
+                _reply(conn, mid)
+            return session
+
+        # Forwarded to the worker.
+        if not session.alive:
+            if kind in ("stdin", "interrupt"):
+                return session
+            session.detach(conn)
+            session = Session(self)
+            session.attach(conn)
+            conn.send({"type": "notice", "message": f"previous worker exited; started {session.label}"})
+        try:
+            session.send_to_worker(msg)
+        except (OSError, ValueError) as e:
+            if mid is not None:
+                _reply(conn, mid, False, error=f"worker unavailable: {e}")
+        return session
+
+    def _attach(self, conn, session, msg):
+        mid = msg.get("id")
+        name = msg.get("name")
+        target = self.find(name)
+        if target is None:
+            _reply(conn, mid, False, error=f"no daemon named {name!r}")
+            return session
+        if target is session:
+            _reply(conn, mid, name=name)
+            return session
+        with target.lock:
+            prev = target.conn
+            if prev is not None and not prev.closed and not msg.get("force"):
+                _reply(conn, mid, False, error=f"daemon {name!r} is attached to another client (use force)")
+                return session
+            session.detach(conn)
+            if not session.daemon:
+                session.terminate()
+            _reply(conn, mid, name=name, pid=target.proc.pid)
+            target.attach(conn)
+        if prev is not None and prev is not conn:
+            prev.send({"type": "notice", "message": f"daemon {name!r} was taken over by another client"})
+            prev.close()
+        log.info("daemon %s attached by %s:%s", name, *conn.addr[:2])
+        return target
+
+    def serve_forever(self):
+        with socket.create_server((self.host, self.port)) as srv:
+            srv.settimeout(1.0)  # lets Ctrl+C through on Windows
+            log.info("pyexeproxy listening on %s:%s", self.host, self.port)
+            while True:
+                try:
+                    sock, addr = srv.accept()
+                except socket.timeout:
+                    continue
+                sock.settimeout(None)
+                threading.Thread(target=self.handle, args=(sock, addr), daemon=True).start()
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--worker":
+        worker_main()
+        return
+
+    parser = argparse.ArgumentParser(description="Remote Python execution proxy server.")
+    parser.add_argument("port", type=int, nargs="?", default=DEFAULT_PORT,
+                        help=f"TCP port to listen on (default: {DEFAULT_PORT})")
+    parser.add_argument("--host", default="127.0.0.1",
+                        help="interface to bind (default: 127.0.0.1; use 0.0.0.0 with care)")
+    parser.add_argument("--token", default=os.environ.get(TOKEN_ENV),
+                        help=f"shared secret clients must send (default: ${TOKEN_ENV})")
+    parser.add_argument("--workdir", help="working directory for worker processes")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.host not in ("127.0.0.1", "localhost", "::1") and not args.token:
+        log.warning("listening on %s without --token: anyone who can connect can run code", args.host)
+    try:
+        ProxyServer(args.host, args.port, args.token, args.workdir).serve_forever()
+    except KeyboardInterrupt:
+        log.info("shutting down")
+
+
+if __name__ == "__main__":
+    main()
