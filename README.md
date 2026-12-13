@@ -8,6 +8,16 @@
 
 > **Security:** the server runs any code that clients send. By default it listens only on `127.0.0.1`. If you bind it to another interface, set `--token` (or `PYEXEPROXY_TOKEN`) and use it only on trusted networks.
 
+## Tests
+
+Run the standard-library test suite with:
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+GitHub Actions runs the tests on Windows and Linux for pushes and pull requests targeting `main`.
+
 ## Server
 
 ```
