@@ -1,5 +1,10 @@
 # Python Execution Proxy
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Tests](https://github.com/zjgoggle/PyExeProxy/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/zjgoggle/PyExeProxy/actions/workflows/tests.yml?query=branch%3Amain)
+[![CI Python versions](https://img.shields.io/badge/CI%20Python-3.10%20%7C%203.12%20%7C%203.14-blue?logo=python&logoColor=white)](.github/workflows/tests.yml)
+[![CI platforms](https://img.shields.io/badge/CI-Windows%20%7C%20Linux-555?logo=githubactions&logoColor=white)](.github/workflows/tests.yml)
+
 `pyexeproxy.py` is a TCP server. For each connection it starts a child Python process (a worker) that:
 - loads `.zip` packages and `.py` modules **in memory only**, so the session can import them;
 - runs scripts in a persistent `__main__` namespace and streams stdout/stderr back to the client;
@@ -7,6 +12,16 @@
 - can run in **daemon mode**, so it keeps running after the client disconnects and can be attached again by name.
 
 > **Security:** the server runs any code that clients send. By default it listens only on `127.0.0.1`. If you bind it to another interface, set `--token` (or `PYEXEPROXY_TOKEN`) and use it only on trusted networks.
+
+## Installation
+
+Python 3.10 or later is required. From a checkout, install the server and client with:
+
+```sh
+python -m pip install .
+```
+
+Run the installed commands with `pyexeproxy` and `pyexeproxy-client`. The original `python pyexeproxy.py` and `python pyexeproxy_client.py` commands also work from the checkout.
 
 ## Tests
 
@@ -16,7 +31,7 @@ Run the standard-library test suite with:
 python -m unittest discover -s tests -v
 ```
 
-GitHub Actions runs the tests on Windows and Linux for pushes and pull requests targeting `main`.
+After installation, run `python tests/installed_smoke.py` to check the installed commands and worker. GitHub Actions runs these checks on Windows and Linux for pushes and pull requests targeting `main`.
 
 ## Server
 
