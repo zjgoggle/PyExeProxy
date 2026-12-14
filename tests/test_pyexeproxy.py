@@ -4,10 +4,12 @@ import json
 import contextlib
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -76,9 +78,11 @@ class MemoryImporterTests(unittest.TestCase):
 
 
 class IntegrationTests(unittest.TestCase):
+    server_module = pyexeproxy
+
     @classmethod
     def setUpClass(cls):
-        cls.server = pyexeproxy.ProxyServer("127.0.0.1", 0, token="test-secret")
+        cls.server = cls.server_module.ProxyServer("127.0.0.1", 0, token="test-secret")
         cls.listener = socket.create_server((cls.server.host, cls.server.port))
         cls.listener.settimeout(0.1)
         cls.port = cls.listener.getsockname()[1]
@@ -140,6 +144,16 @@ class IntegrationTests(unittest.TestCase):
             self.assertFalse(client.repl_line("")["more"])
         self.assertEqual(output.getvalue(), "Name: Ada\nADA\n")
 
+    def test_traceback_excludes_proxy_frames(self):
+        client = self.connect()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            result = client.run_code("raise ValueError('example')", filename="client_script.py")
+        self.assertFalse(result["ok"])
+        self.assertIn('File "client_script.py"', errors.getvalue())
+        self.assertNotIn("_run_user", errors.getvalue())
+        self.assertNotIn('in run\n', errors.getvalue())
+
     def test_client_loads_module_and_zip(self):
         client = self.connect()
         with tempfile.TemporaryDirectory() as directory:
@@ -176,6 +190,107 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(second.run_code("print(value)")["ok"])
         self.assertEqual(output.getvalue(), "123\n")
         self.assertTrue(second.kill("integration-test")["ok"])
+
+
+class InMemoryIntegrationTests(IntegrationTests):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(pyexeproxy.__file__).read_text(encoding="utf-8").split("\ndef main():", 1)[0]
+        source += "\n# Large source with non-ASCII text: \u03bb\n#" + "x" * 150000
+        namespace = {"__name__": "__main__", "source_code": source}
+        exec(source, namespace)
+        cls.server_module = types.SimpleNamespace(ProxyServer=namespace["ProxyServer"])
+        super().setUpClass()
+
+
+class InteractiveMemoryTests(unittest.TestCase):
+    def test_pasted_source_runs_in_interactive_interpreter(self):
+        source = Path(pyexeproxy.__file__).read_text(encoding="utf-8").split("\ndef main():", 1)[0]
+        self.assertNotIn("'''", source)
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            port = listener.getsockname()[1]
+        stderr = tempfile.TemporaryFile()
+        self.addCleanup(stderr.close)
+        server = subprocess.Popen(
+            [sys.executable, "-u", "-i"], stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=stderr,
+        )
+        try:
+            commands = (
+                "source_code = r'''\n" + source + "\n'''\n"
+                "exec(source_code)\n"
+                f"ProxyServer('127.0.0.1', {port}).serve_forever()\n"
+            )
+            server.stdin.write(commands.encode("utf-8"))
+            server.stdin.flush()
+            deadline = time.monotonic() + 15
+            while True:
+                try:
+                    client = pyexeproxy_client.ProxyClient("127.0.0.1", port, connect_timeout=0.2)
+                    break
+                except OSError:
+                    if server.poll() is not None or time.monotonic() >= deadline:
+                        self.fail("Interactive in-memory server failed to start")
+                    time.sleep(0.05)
+            try:
+                timer = threading.Timer(15, client.close)
+                timer.daemon = True
+                timer.start()
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = client.run_code("print('interactive worker works')")
+                self.assertTrue(result["ok"])
+                self.assertEqual(output.getvalue(), "interactive worker works\n")
+            finally:
+                timer.cancel()
+                client.close()
+        finally:
+            server.terminate()
+            server.wait(timeout=10)
+            server.stdin.close()
+        stderr.seek(0)
+        logs = stderr.read().decode("utf-8", errors="replace")
+        self.assertIn(f"INFO pyexeproxy listening on 127.0.0.1:{port}", logs)
+        self.assertIn("INFO connection from 127.0.0.1:", logs)
+        self.assertIn("INFO started worker pid=", logs)
+
+    def test_existing_logging_configuration_is_preserved(self):
+        source = Path(pyexeproxy.__file__).read_text(encoding="utf-8").split("\ndef main():", 1)[0]
+        script = """
+import logging
+import sys
+from unittest import mock
+logging.basicConfig(level=logging.WARNING, stream=sys.stdout)
+root = logging.getLogger()
+handler = root.handlers[0]
+source_code = sys.stdin.read()
+exec(source_code)
+with mock.patch.object(socket, "create_server", side_effect=RuntimeError("stop")):
+    try:
+        ProxyServer("127.0.0.1", 0).serve_forever()
+    except RuntimeError as error:
+        assert str(error) == "stop"
+assert root.level == logging.WARNING
+assert root.handlers == [handler]
+"""
+        subprocess.run(
+            [sys.executable, "-c", script], input=source, text=True,
+            capture_output=True, timeout=15, check=True,
+        )
+
+    def test_source_code_takes_precedence_over_inherited_file(self):
+        source = Path(pyexeproxy.__file__).read_text(encoding="utf-8").split("\ndef main():", 1)[0]
+        namespace = {"__name__": "__main__", "__file__": "not-the-proxy.py", "source_code": source}
+        exec(source, namespace)
+        self.assertIsNone(namespace["THIS_FILE"])
+
+    def test_missing_or_invalid_source_code_is_reported(self):
+        source = Path(pyexeproxy.__file__).read_text(encoding="utf-8").split("\ndef main():", 1)[0]
+        with self.assertRaisesRegex(RuntimeError, "requires source_code"):
+            exec(source, {"__name__": "__main__"})
+        with self.assertRaisesRegex(TypeError, "source_code must be a string"):
+            exec(source, {"__name__": "__main__", "source_code": 123})
 
 
 if __name__ == "__main__":

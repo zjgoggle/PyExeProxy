@@ -41,9 +41,50 @@ python pyexeproxy.py [PORT] [--host 127.0.0.1] [--token SECRET] [--workdir DIR] 
 
 The default port is **9000**. The client uses the same default, so it connects to `127.0.0.1:9000` when you don't give a target. The target can be `HOST:PORT`, `HOST`, or `PORT`.
 
+### Running the server from memory
+
+The server can also be started in a Python interactive console without saving
+the proxy source on the server machine:
+
+1. Copy the contents of `pyexeproxy.py` from the first line through the end of
+   `ProxyServer.serve_forever`, stopping **before** `def main():`. Do not copy
+   `main` or the final `if __name__ == "__main__":` block.
+2. In the interactive console, paste the copied text between the delimiters
+   below. The `r` prefix preserves backslashes in the source.
+
+   ```python
+   source_code = r'''
+   # Paste the copied source here, without adding indentation.
+   '''
+   ```
+
+3. Execute the source in the same namespace as `source_code`, then start the
+   server:
+
+   ```python
+   exec(source_code)
+   ProxyServer("127.0.0.1", 9000).serve_forever()
+   ```
+
+   To listen on another interface, supply a token and use only a trusted
+   network, for example
+   `ProxyServer("0.0.0.0", 9000, token="your-secret").serve_forever()`.
+   An optional `workdir` argument sets the worker processes' working directory.
+   Press Ctrl+C in the server console to stop it.
+
+When no logging handlers are configured, memory mode configures INFO-level
+logging to the console, like file mode. Existing logging handlers and levels
+are left unchanged, so configure logging before starting the server if you
+want a different level or destination.
+
+The exact `source_code` variable must remain in the execution namespace when
+`exec` runs. The server sends it to each new worker over a local pipe; neither
+the proxy source nor worker bootstrap is saved to a file. This does not prevent
+code executed by clients, Python, or imported packages from creating files.
+
 ### Internal `--worker` mode
 
-The server re-launches itself as `python pyexeproxy.py --worker` to create the child process for each connection (or daemon). This is an internal mode — don't run it by hand.
+In file mode, the server re-launches itself as `python pyexeproxy.py --worker` to create the child process for each connection (or daemon). In memory mode it starts a worker using the source sent over a pipe. These are internal modes — don't run them by hand.
 
 In worker mode the process:
 - reads commands from the server over its **stdin pipe** and writes results/output back over its **stdout pipe**, using the same length-prefixed JSON frames as the TCP protocol;

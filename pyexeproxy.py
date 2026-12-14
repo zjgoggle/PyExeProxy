@@ -52,8 +52,39 @@ MAX_FRAME = 512 * 1024 * 1024
 BACKLOG_LIMIT = 10000
 MAX_NAME_LEN = 128
 DEFAULT_PORT = 9000
-THIS_FILE = os.path.abspath(__file__)
+PROXY_FILENAME = sys._getframe().f_code.co_filename
+MEMORY_SOURCE = globals().get("source_code")
+if MEMORY_SOURCE is not None and not isinstance(MEMORY_SOURCE, str):
+    raise TypeError("source_code must be a string")
+if MEMORY_SOURCE is None:
+    if "__file__" not in globals():
+        raise RuntimeError("in-memory execution requires source_code in the execution namespace")
+    THIS_FILE = os.path.abspath(__file__)
+else:
+    THIS_FILE = None
 TOKEN_ENV = "PYEXEPROXY_TOKEN"
+
+MEMORY_WORKER_BOOTSTRAP = """
+import os
+import sys
+if os.name == "nt":
+    import msvcrt
+    msvcrt.setmode(0, os.O_BINARY)
+def read_exact(size):
+    chunks = []
+    while size:
+        chunk = os.read(0, size)
+        if not chunk:
+            raise EOFError("incomplete in-memory worker source")
+        chunks.append(chunk)
+        size -= len(chunk)
+    return b"".join(chunks)
+size = int.from_bytes(read_exact(8), "big")
+source = read_exact(size).decode("utf-8")
+namespace = {"__name__": "__pyexeproxy_worker__", "source_code": source}
+exec(compile(source, "<pyexeproxy-memory>", "exec"), namespace)
+namespace["worker_main"]()
+"""
 
 # Commands handled by the server itself; everything else is forwarded to the worker.
 SERVER_COMMANDS = {"daemon", "list", "attach", "kill"}
@@ -426,7 +457,7 @@ class Worker:
             return {"ok": True, "exit_code": exit_code}
         except BaseException as e:
             tb = e.__traceback__
-            while tb is not None and os.path.abspath(tb.tb_frame.f_code.co_filename) == THIS_FILE:
+            while tb is not None and tb.tb_frame.f_code.co_filename == PROXY_FILENAME:
                 tb = tb.tb_next
             sys.stderr.write("".join(traceback.format_exception(type(e), e, tb)))
             return {"ok": False, "error": f"{type(e).__name__}: {e}"}
@@ -536,10 +567,27 @@ class Session:
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
         else:
             kwargs["start_new_session"] = True
+        if MEMORY_SOURCE is None:
+            worker_command = [sys.executable, THIS_FILE, "--worker"]
+        else:
+            worker_command = [sys.executable, "-c", MEMORY_WORKER_BOOTSTRAP]
         self.proc = subprocess.Popen(
-            [sys.executable, THIS_FILE, "--worker"],
+            worker_command,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             cwd=server.workdir, env=env, **kwargs)
+        if MEMORY_SOURCE is not None:
+            source = MEMORY_SOURCE.encode("utf-8")
+            try:
+                self.proc.stdin.write(len(source).to_bytes(8, "big"))
+                self.proc.stdin.write(source)
+                self.proc.stdin.flush()
+            except OSError:
+                self.proc.kill()
+                self.proc.wait()
+                self.proc.stdin.close()
+                self.proc.stdout.close()
+                self.proc.stderr.close()
+                raise
         threading.Thread(target=self._pump_messages, daemon=True).start()
         threading.Thread(target=self._pump_stderr, daemon=True).start()
         log.info("started worker pid=%s for %s", self.proc.pid, self.label)
@@ -782,6 +830,9 @@ class ProxyServer:
         return target
 
     def serve_forever(self):
+        if MEMORY_SOURCE is not None and not log.hasHandlers():
+            logging.basicConfig(level=logging.INFO,
+                                format="%(asctime)s %(levelname)s %(message)s")
         with socket.create_server((self.host, self.port)) as srv:
             srv.settimeout(1.0)  # lets Ctrl+C through on Windows
             log.info("pyexeproxy listening on %s:%s", self.host, self.port)
