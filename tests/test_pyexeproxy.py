@@ -170,6 +170,53 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(result["ok"])
             self.assertEqual(output.getvalue(), "42\n")
 
+    def test_client_loads_source_as_package(self):
+        client = self.connect()
+        source = "# coding: latin-1\nvalue = 'caf\u00e9'\n"
+        result = client.load_package(source, "source_package")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(result["modules"], ["source_package"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = client.run_code(
+                "import source_package; print(source_package.value, hasattr(source_package, '__path__'))"
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(output.getvalue(), "caf\u00e9 True\n")
+
+        result = client.load_package("value = 42\n", "source_package")
+        self.assertTrue(result["ok"], result)
+        with contextlib.redirect_stdout(output):
+            result = client.run_code("import source_package; print(source_package.value)")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(output.getvalue().endswith("42\n"))
+
+        result = client.load_package("value =\n", "source_package")
+        self.assertFalse(result["ok"])
+        self.assertIn("SyntaxError", result["error"])
+        with contextlib.redirect_stdout(output):
+            result = client.run_code("import source_package; print(source_package.value)")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(output.getvalue().endswith("42\n42\n"))
+
+    def test_client_rejects_invalid_package_names(self):
+        client = self.connect()
+        for name in ("", "parent.child", "../escape", "class", "not-valid"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                client.load_package("value = 1", name)
+        with self.assertRaisesRegex(TypeError, "source must be a string"):
+            client.load_package(b"value = 1", "source_package")
+
+    def test_client_loads_source_with_utf8_bom(self):
+        client = self.connect()
+        result = client.load_package("\ufeff# coding: utf-8\nvalue = '\u03bb'\n", "bom_package")
+        self.assertTrue(result["ok"], result)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = client.run_code("import bom_package; print(bom_package.value)")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(output.getvalue(), "\u03bb\n")
+
     def test_daemon_can_be_attached_and_killed(self):
         first = self.connect()
         self.assertTrue(first.run_code("value = 123")["ok"])

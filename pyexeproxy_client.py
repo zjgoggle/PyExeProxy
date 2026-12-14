@@ -16,7 +16,9 @@ With no actions, an interactive REPL is started.
 
 import argparse
 import base64
+import io
 import json
+import keyword
 import os
 import shlex
 import socket
@@ -25,6 +27,7 @@ import sys
 import time
 import tokenize
 import uuid
+import zipfile
 
 HEADER = struct.Struct(">I")
 TOKEN_ENV = "PYEXEPROXY_TOKEN"
@@ -146,6 +149,21 @@ class ProxyClient:
             data = f.read()
         return self.request({"type": "load_module", "name": name,
                              "filename": os.path.basename(path), "data": _b64(data)})
+
+    def load_package(self, source, name):
+        """Load a source string as an in-memory package's __init__.py."""
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"invalid top-level package name: {name!r}")
+        if not isinstance(source, str):
+            raise TypeError("package source must be a string")
+        encoding, _ = tokenize.detect_encoding(io.BytesIO(source.encode("utf-8")).readline)
+        if encoding == "utf-8-sig":
+            source = source.removeprefix("\ufeff")
+        data = source.encode(encoding)
+        archive = io.BytesIO()
+        with zipfile.ZipFile(archive, "w") as package:
+            package.writestr(f"{name}/__init__.py", data)
+        return self.request({"type": "load_zip", "name": f"{name}.zip", "data": _b64(archive.getvalue())})
 
     def load(self, path, name=None):
         if path.lower().endswith(".zip"):

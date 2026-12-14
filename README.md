@@ -112,6 +112,31 @@ python pyexeproxy_client.py --kill job1
 
 Other options: `--reset` clears `__main__`, `--script -` reads the script from stdin, and `--token` sends the shared secret.
 
+### Loading package source from Python
+
+Use `ProxyClient.load_package(source, name)` to send a source string as the
+`__init__.py` of a top-level package, without creating a local or remote file:
+
+```python
+from pyexeproxy_client import ProxyClient
+
+client = ProxyClient("127.0.0.1", 9000)
+try:
+    source_code = "def greet(name):\n    return f'Hello, {name}!'\n"
+    result = client.load_package(source_code, "mypackage")
+    if not result["ok"]:
+        raise RuntimeError(result["error"])
+    client.run_code("import mypackage; print(mypackage.greet('Ada'))")
+finally:
+    client.close()
+```
+
+The package name must be a single Python identifier, not a keyword. Loading
+compiles and registers the package; its source runs on import. The result has
+the same shape as `load_zip`, including `ok`, `modules` on success, and `error`
+on failure. A source encoding declaration is respected. To run a script string
+directly instead, use `client.run_code(source_code)`.
+
 ### Interactive mode
 
 The client starts a REPL when you pass `-i`/`--interactive`, or when you give no actions:
