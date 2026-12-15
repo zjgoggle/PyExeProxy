@@ -137,6 +137,86 @@ the same shape as `load_zip`, including `ok`, `modules` on success, and `error`
 on failure. A source encoding declaration is respected. To run a script string
 directly instead, use `client.run_code(source_code)`.
 
+### Client-side files and streams
+
+Code sent with `-c` runs on the server, so ordinary file paths in that code
+refer to the server's filesystem. To use a client-side file instead, bind it
+to a remote variable with `--client-read NAME=PATH` or
+`--client-write NAME=PATH`. These are ordered actions: attach first, bind the
+stream, then run the code. Both server and client must be updated.
+Restart the server and recreate any existing daemon so its worker also runs the
+updated code.
+
+`NAME` creates a Python variable in the proxy server worker's persistent
+`__main__` namespace. Its value is a stream proxy connected to the client-side
+file. Use the variable without quotes in remote code: `destination` refers to
+the stream, while `'destination'` is a string that `serial_xfer.pull_file`
+interprets as a server-side file path. Binding a name replaces any existing
+variable with that name in the worker's namespace.
+
+For example, after starting your `testcom` daemon and loading `serial_xfer`:
+
+```powershell
+# Receive from the serial device and write on the proxy client:
+python .\pyexeproxy_client.py --attach testcom --client-write destination_stream=a-README.md -c "serial_xfer.pull_file(ser, '~/tmp/README.md', destination_stream)"
+
+# Read on the proxy client and send to the serial device:
+python .\pyexeproxy_client.py --attach testcom --client-read source_stream=README.md -c "serial_xfer.push_file(ser, source_stream, '~/tmp/README.md')"
+```
+
+The remote variable implements binary `read` or `write`/`sendall` and `flush`,
+depending on its mode. It is not a server-side file and does not have a usable
+server file descriptor or path. The current `serial_xfer.pull_file` buffers
+the entire file in server memory before writing it to its destination; this
+feature avoids a server-side file, not that memory usage. Its `push_file`
+treats a stream as an unknown-length source; specify the complete remote
+filename rather than relying on a filename inferred from a local path.
+
+`--client-write` opens and **truncates** the destination when the binding
+action runs, even if a later command fails. A failed transfer can leave an empty
+or partial file. Parent directories must already exist. Files opened by these
+options are closed when the client exits.
+
+Python clients can instead bind their own binary file-like object or socket:
+
+```python
+import socket
+from pyexeproxy_client import ProxyClient
+
+client = ProxyClient("127.0.0.1", 9000)
+try:
+    result = client.attach("testcom")
+    if not result["ok"]:
+        raise RuntimeError(result["error"])
+    with socket.create_connection(("127.0.0.1", 9001), timeout=30) as destination:
+        result = client.bind_stream("destination_stream", destination, "write")
+        if not result["ok"]:
+            raise RuntimeError(result["error"])
+        result = client.run_code(
+            "serial_xfer.pull_file(ser, '~/tmp/README.md', destination_stream)"
+        )
+        if not result["ok"]:
+            raise RuntimeError(result["error"])
+finally:
+    client.close()
+```
+
+For `mode="read"`, `bind_stream` accepts an object with `read(size)` or
+`recv(size)` returning bytes; for `mode="write"`, it accepts `write(data)` or
+`sendall(data)`. The caller owns these objects and must close them. A socket
+source must signal EOF for an unknown-length transfer to finish; a socket
+destination is not automatically shut down. Operations are synchronous, so
+set appropriate socket timeouts and do not rely on simultaneous full-duplex
+I/O over one binding.
+
+Bindings belong to the current client connection and remote namespace. A
+daemon can retain an old variable after disconnect, but it no longer has access
+to the former client's stream; bind a new stream after attaching. Resetting the
+namespace also removes the variables. Disconnecting during an operation
+causes the remote operation to fail; transfers are not resumed automatically.
+Stream requests are served while the client is waiting for a proxy command or
+input, not while it is idle at the REPL prompt or disconnected.
+
 ### Interactive mode
 
 The client starts a REPL when you pass `-i`/`--interactive`, or when you give no actions:
@@ -201,6 +281,8 @@ Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binar
 | `load_module` | `id`, `name`, `filename`, `data` (b64) |
 | `exec` | `id`, `source`, `filename`, `fresh` |
 | `repl` | `id`, `source` (one line) or `reset` |
+| `bind_stream` | `id`, remote variable `name`, opaque `stream_id`, `mode` (`read`/`write`) |
+| `stream_response` | `request_id`, `ok`, optional `data` (b64) or `error` |
 | `stdin` | `data` or `eof: true` |
 | `interrupt` | – |
 | `daemon` | `id`, `enable`, `name` |
@@ -213,6 +295,7 @@ Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binar
 | `output` | `id`, `stream` (`stdout`/`stderr`), `data` |
 | `output` (binary) | `id`, `stream`, `data_b64` (base64 bytes), `data` (compatibility warning) |
 | `input_request` | `id` |
+| `stream_request` | `request_id`, `stream_id`, `operation` (`read`/`write`/`flush`), `size` or `data` (b64) |
 | `notice`, `worker_exit`, `error` | info |
 
 Binary output requires updated server and client code. Older clients display a

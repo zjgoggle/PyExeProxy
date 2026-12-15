@@ -32,6 +32,7 @@ import importlib.util
 import io
 import itertools
 import json
+import keyword
 import linecache
 import logging
 import os
@@ -51,6 +52,7 @@ HEADER = struct.Struct(">I")
 MAX_FRAME = 512 * 1024 * 1024
 BACKLOG_LIMIT = 10000
 MAX_NAME_LEN = 128
+STREAM_CHUNK_SIZE = 64 * 1024
 DEFAULT_PORT = 9000
 PROXY_FILENAME = sys._getframe().f_code.co_filename
 MEMORY_SOURCE = globals().get("source_code")
@@ -351,6 +353,55 @@ class _InStream(io.TextIOBase):
         return data
 
 
+class _ClientStream:
+    """Binary stream backed by an object in the currently attached client."""
+
+    def __init__(self, worker, stream_id, mode):
+        self._worker = worker
+        self._stream_id = stream_id
+        self._mode = mode
+
+    def read(self, size=-1):
+        if self._mode != "read":
+            raise io.UnsupportedOperation("stream is not readable")
+        if not isinstance(size, int):
+            raise TypeError("size must be an integer")
+        chunks = []
+        remaining = size
+        while remaining != 0:
+            length = STREAM_CHUNK_SIZE if remaining < 0 else min(remaining, STREAM_CHUNK_SIZE)
+            reply = self._worker.stream_request(self._stream_id, "read", size=length)
+            chunk = base64.b64decode(reply["data"], validate=True)
+            if len(chunk) > length:
+                raise OSError("client returned more bytes than requested")
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if remaining > 0:
+                remaining -= len(chunk)
+            # A bounded read may return fewer bytes than requested, as with sockets.
+            if size >= 0:
+                break
+        return b"".join(chunks)
+
+    def write(self, data):
+        if self._mode != "write":
+            raise io.UnsupportedOperation("stream is not writable")
+        data = memoryview(data).tobytes()
+        for offset in range(0, len(data), STREAM_CHUNK_SIZE):
+            chunk = data[offset:offset + STREAM_CHUNK_SIZE]
+            self._worker.stream_request(
+                self._stream_id, "write", data=base64.b64encode(chunk).decode("ascii"))
+        return len(data)
+
+    def sendall(self, data):
+        self.write(data)
+
+    def flush(self):
+        if self._mode == "write":
+            self._worker.stream_request(self._stream_id, "flush")
+
+
 class Worker:
     def __init__(self, proto_in, proto_out):
         self._in = proto_in
@@ -358,6 +409,8 @@ class Worker:
         self._out_lock = threading.Lock()
         self.commands = queue.Queue()
         self.stdin = queue.Queue()
+        self._stream_lock = threading.Lock()
+        self._stream_pending = {}
         self.current_id = None
         self.busy = False
         self.importer = MemoryImporter()
@@ -373,6 +426,7 @@ class Worker:
             "exec": self.cmd_exec,
             "repl": self.cmd_repl,
             "ping": lambda msg: {"ok": True},
+            "bind_stream": self.cmd_bind_stream,
         }
 
     def send(self, msg):
@@ -400,6 +454,27 @@ class Worker:
             except queue.Empty:
                 pass
 
+    def stream_request(self, stream_id, operation, **fields):
+        request_id = uuid.uuid4().hex
+        replies = queue.Queue()
+        with self._stream_lock:
+            self._stream_pending[request_id] = replies
+        try:
+            self.send(dict(fields, type="stream_request", request_id=request_id,
+                           stream_id=stream_id, operation=operation))
+            while True:
+                try:
+                    reply = replies.get(timeout=0.1)
+                    break
+                except queue.Empty:
+                    pass
+            if not reply.get("ok"):
+                raise OSError(reply.get("error", "client stream request failed"))
+            return reply
+        finally:
+            with self._stream_lock:
+                self._stream_pending.pop(request_id, None)
+
     def _next_command(self):
         while True:
             try:
@@ -418,6 +493,15 @@ class Worker:
             kind = msg.get("type")
             if kind == "stdin":
                 self.stdin.put(None if msg.get("eof") else str(msg.get("data", "")))
+            elif kind == "stream_response":
+                with self._stream_lock:
+                    replies = self._stream_pending.get(msg.get("request_id"))
+                    if replies is not None:
+                        replies.put(msg)
+            elif kind == "stream_disconnect":
+                with self._stream_lock:
+                    for replies in self._stream_pending.values():
+                        replies.put({"ok": False, "error": "client disconnected during stream operation"})
             elif kind == "interrupt":
                 if self.busy:
                     import _thread
@@ -426,6 +510,15 @@ class Worker:
                 self.commands.put(msg)
 
     # --- command handlers ---------------------------------------------------
+    def cmd_bind_stream(self, msg):
+        name, stream_id, mode = msg.get("name"), msg.get("stream_id"), msg.get("mode")
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"invalid stream variable name {name!r}")
+        if not isinstance(stream_id, str) or not stream_id or mode not in ("read", "write"):
+            raise ValueError("invalid client stream binding")
+        self.main.__dict__[name] = _ClientStream(self, stream_id, mode)
+        return {"ok": True}
+
     def cmd_load_zip(self, msg):
         data = base64.b64decode(msg["data"])
         modules = self.importer.add_zip(msg.get("name") or "archive.zip", data)
@@ -629,6 +722,13 @@ class Session:
         with self.lock:
             if self.conn is not None and self.conn.send(msg):
                 return
+            if msg.get("type") == "stream_request":
+                try:
+                    self.send_to_worker({"type": "stream_response", "request_id": msg["request_id"],
+                                         "ok": False, "error": "no client attached for stream operation"})
+                except (OSError, ValueError) as error:
+                    log.warning("cannot report client stream failure: %s", error)
+                return
             if self.daemon:
                 self.backlog.append(msg)
 
@@ -636,14 +736,23 @@ class Session:
         """Attach a connection and replay buffered output. Returns previous connection."""
         with self.lock:
             prev, self.conn = self.conn, conn
+            if prev is not None and prev is not conn:
+                self._disconnect_streams()
             while self.backlog:
                 conn.send(self.backlog.popleft())
             return prev
+
+    def _disconnect_streams(self):
+        try:
+            self.send_to_worker({"type": "stream_disconnect"})
+        except (OSError, ValueError) as error:
+            log.warning("cannot notify worker of client stream disconnect: %s", error)
 
     def detach(self, conn):
         with self.lock:
             if self.conn is conn:
                 self.conn = None
+                self._disconnect_streams()
 
     def terminate(self):
         self.server.unregister(self)
@@ -776,6 +885,15 @@ class ProxyServer:
     def _handle_message(self, conn, session, msg):
         kind = msg.get("type")
         mid = msg.get("id")
+
+        if kind == "stream_response":
+            with session.lock:
+                if session.conn is conn and session.alive:
+                    try:
+                        session.send_to_worker(msg)
+                    except (OSError, ValueError) as error:
+                        log.warning("cannot forward client stream response: %s", error)
+            return session
 
         if kind == "daemon":
             if msg.get("enable", True):

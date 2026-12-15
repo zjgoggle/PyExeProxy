@@ -54,6 +54,8 @@ class ProxyClient:
         self.sock.settimeout(0.2)
         self._buf = bytearray()
         self._pending = collections.deque()
+        self._streams = {}
+        self._owned_streams = []
         if token:
             self._send({"type": "auth", "token": token})
         hello = self._recv()
@@ -95,6 +97,16 @@ class ProxyClient:
             self.sock.close()
         except OSError:
             pass
+        errors = []
+        for stream in self._owned_streams:
+            try:
+                stream.close()
+            except OSError as error:
+                errors.append(error)
+        self._owned_streams.clear()
+        self._streams.clear()
+        if errors:
+            raise ProxyError(f"failed to close client stream: {errors[0]}")
 
     # --- message handling ---------------------------------------------------
     def request(self, msg):
@@ -130,6 +142,8 @@ class ProxyClient:
             stream.flush()
         elif kind == "input_request":
             self._answer_input(msg)
+        elif kind == "stream_request":
+            self._answer_stream(msg)
         elif kind == "result":
             if not msg.get("ok"):
                 _note(f"an earlier command failed: {msg.get('error')}")
@@ -151,7 +165,7 @@ class ProxyClient:
                     reply = self._recv(stop)
                     if reply is None:
                         return
-                    if reply.get("type") != "output":
+                    if reply.get("type") not in ("output", "stream_request"):
                         self._pending.append(reply)
                         return
                     self._dispatch(reply)
@@ -176,7 +190,91 @@ class ProxyClient:
             raise errors[0]
         self._send(response)
 
+    def _answer_stream(self, msg):
+        response = {"type": "stream_response", "request_id": msg.get("request_id")}
+        try:
+            entry = self._streams.get(msg.get("stream_id"))
+            if entry is None:
+                raise OSError("client stream is not bound to this connection")
+            stream, mode = entry
+            operation = msg.get("operation")
+            if operation == "read" and mode == "read":
+                size = msg.get("size")
+                if not isinstance(size, int) or not 0 < size <= 64 * 1024:
+                    raise ValueError("invalid client stream read size")
+                recv = getattr(stream, "recv", None)
+                data = recv(size) if callable(recv) else stream.read(size)
+                if not isinstance(data, (bytes, bytearray, memoryview)):
+                    raise TypeError("client stream must return bytes")
+                if len(data) > size:
+                    raise ValueError("client stream returned too many bytes")
+                response["data"] = _b64(data)
+            elif operation == "write" and mode == "write":
+                data = base64.b64decode(msg["data"], validate=True)
+                if len(data) > 64 * 1024:
+                    raise ValueError("client stream write is too large")
+                sendall = getattr(stream, "sendall", None)
+                if callable(sendall):
+                    sendall(data)
+                else:
+                    remaining = memoryview(data)
+                    while remaining:
+                        written = stream.write(remaining)
+                        if not isinstance(written, int) or written <= 0 or written > len(remaining):
+                            raise OSError("client stream failed to write all bytes")
+                        remaining = remaining[written:]
+                    if callable(getattr(stream, "flush", None)):
+                        stream.flush()
+            elif operation == "flush" and mode == "write":
+                if callable(getattr(stream, "flush", None)):
+                    stream.flush()
+            else:
+                raise ValueError(f"invalid client stream operation: {operation!r}")
+            response["ok"] = True
+        except Exception as error:
+            response.update(ok=False, error=f"{type(error).__name__}: {error}")
+        self._send(response)
+
     # --- commands -----------------------------------------------------------
+    def bind_stream(self, name, stream, mode):
+        """Bind a caller-owned binary file-like object or socket in remote globals."""
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"invalid stream variable name {name!r}")
+        if mode not in ("read", "write"):
+            raise ValueError("stream mode must be 'read' or 'write'")
+        methods = ("read", "recv") if mode == "read" else ("write", "sendall")
+        if not any(callable(getattr(stream, method, None)) for method in methods):
+            raise TypeError(f"client stream must support {mode}")
+        stream_id = uuid.uuid4().hex
+        self._streams[stream_id] = (stream, mode)
+        try:
+            result = self.request({"type": "bind_stream", "name": name,
+                                   "stream_id": stream_id, "mode": mode})
+        except BaseException:
+            del self._streams[stream_id]
+            raise
+        if not result.get("ok"):
+            del self._streams[stream_id]
+        return result
+
+    def bind_file(self, name, path, mode):
+        """Bind a client file, owned and closed by this client."""
+        if mode not in ("read", "write"):
+            raise ValueError("stream mode must be 'read' or 'write'")
+        if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"invalid stream variable name {name!r}")
+        stream = open(path, "rb" if mode == "read" else "wb")
+        try:
+            result = self.bind_stream(name, stream, mode)
+        except BaseException:
+            stream.close()
+            raise
+        if result.get("ok"):
+            self._owned_streams.append(stream)
+        else:
+            stream.close()
+        return result
+
     def load_zip(self, path, name=None):
         with open(path, "rb") as f:
             data = f.read()
@@ -400,6 +498,10 @@ def main():
                      help="load a .py file as an importable module (name defaults to file stem)")
     act.add_argument("--script", metavar="PATH", action=_Ordered, help="run a script file as __main__ ('-' = stdin)")
     act.add_argument("-c", "--code", metavar="TEXT", action=_Ordered, help="run source text as __main__")
+    act.add_argument("--client-read", metavar="NAME=PATH", action=_Ordered,
+                     help="bind a local binary file as a readable remote stream")
+    act.add_argument("--client-write", metavar="NAME=PATH", action=_Ordered,
+                     help="bind a local binary file as a writable remote stream (truncates PATH)")
     act.add_argument("--reset", nargs=0, action=_Ordered, help="clear the __main__ namespace")
     act.add_argument("--list", nargs=0, action=_Ordered, help="list running daemons")
     act.add_argument("--kill", metavar="NAME", action=_Ordered, help="kill a daemon")
@@ -435,6 +537,11 @@ def main():
                 res = client.run_script(value)
             elif action == "code":
                 res = client.run_code(value)
+            elif action in ("client_read", "client_write"):
+                name, separator, path = value.partition("=")
+                if not separator or not path:
+                    raise ValueError(f"--{action.replace('_', '-')} requires NAME=PATH")
+                res = client.bind_file(name, path, "read" if action == "client_read" else "write")
             elif action == "reset":
                 res = client.reset()
             elif action == "list":
@@ -448,13 +555,17 @@ def main():
         if args.interactive or not steps:
             client.repl()
         return 0
-    except (OSError, ConnectionError) as e:
+    except (OSError, ProxyError, ValueError) as e:
         _note(str(e))
         return 1
     except KeyboardInterrupt:
         return 130
     finally:
-        client.close()
+        try:
+            client.close()
+        except ProxyError as e:
+            _note(str(e))
+            return 1
 
 
 if __name__ == "__main__":

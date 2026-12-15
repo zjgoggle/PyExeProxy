@@ -306,6 +306,192 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(output.getvalue(), "\u03bb\n")
 
+    def test_client_file_streams_transfer_binary_data(self):
+        client = self.connect()
+        payload = bytes(range(256)) * 1025
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.bin"
+            destination = Path(directory) / "destination.bin"
+            source.write_bytes(payload)
+            self.assertTrue(client.bind_file("source", source, "read")["ok"])
+            self.assertTrue(client.bind_file("destination", destination, "write")["ok"])
+            result = client.run_code(
+                "while True:\n"
+                "    chunk = source.read(70000)\n"
+                "    if not chunk: break\n"
+                "    destination.sendall(chunk)\n"
+                "destination.flush()\n"
+            )
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(destination.read_bytes(), payload)
+            client.close()
+
+    def test_client_streams_support_sockets_and_caller_ownership(self):
+        client = self.connect()
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        right.sendall(b"\x00socket\xff")
+        right.shutdown(socket.SHUT_WR)
+        self.assertTrue(client.bind_stream("source", left, "read")["ok"])
+        destination = io.BytesIO()
+        self.assertTrue(client.bind_stream("destination", destination, "write")["ok"])
+        result = client.run_code("destination.write(source.read())")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(destination.getvalue(), b"\x00socket\xff")
+        client.close()
+        self.assertFalse(destination.closed)
+        self.assertNotEqual(left.fileno(), -1)
+
+    def test_client_stream_socket_destination_and_short_writes(self):
+        client = self.connect()
+        left, right = socket.socketpair()
+        self.addCleanup(left.close)
+        self.addCleanup(right.close)
+        right.settimeout(3)
+        self.assertTrue(client.bind_stream("destination", left, "write")["ok"])
+        self.assertTrue(client.run_code("destination.sendall(b'\\x00socket\\xff')")["ok"])
+        self.assertEqual(right.recv(100), b"\x00socket\xff")
+
+        class ShortWriter:
+            def __init__(self):
+                self.data = bytearray()
+
+            def write(self, data):
+                count = min(len(data), 3)
+                self.data.extend(data[:count])
+                return count
+
+        destination = ShortWriter()
+        self.assertTrue(client.bind_stream("short", destination, "write")["ok"])
+        self.assertTrue(client.run_code("short.write(b'abcdefgh')")["ok"])
+        self.assertEqual(destination.data, b"abcdefgh")
+
+    def test_client_stream_errors_are_reported_to_remote_code(self):
+        client = self.connect()
+        class BrokenSource:
+            def read(self, size):
+                raise OSError("source failure")
+
+        source = BrokenSource()
+        self.assertTrue(client.bind_stream("source", source, "read")["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = client.run_code("source.read(1)")
+        self.assertFalse(result["ok"])
+        self.assertIn("source failure", result["error"])
+        class BrokenDestination:
+            def write(self, data):
+                raise OSError("destination failure")
+
+        self.assertTrue(client.bind_stream("destination", BrokenDestination(), "write")["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = client.run_code("destination.write(b'data')")
+        self.assertFalse(result["ok"])
+        self.assertIn("destination failure", result["error"])
+        self.assertTrue(client.run_code("value = 1")["ok"])
+
+    def test_invalid_file_binding_does_not_truncate(self):
+        client = self.connect()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "existing.bin"
+            path.write_bytes(b"keep")
+            with self.assertRaises(ValueError):
+                client.bind_file("not a name", path, "write")
+            self.assertEqual(path.read_bytes(), b"keep")
+
+    def test_command_line_file_streams(self):
+        payload = bytes(range(256)) * 300
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.bin"
+            destination = Path(directory) / "destination.bin"
+            source.write_bytes(payload)
+            command = [
+                sys.executable, str(Path(pyexeproxy_client.__file__)),
+                f"127.0.0.1:{self.port}", "--token", "test-secret",
+                "--client-read", f"source={source}", "--client-write", f"destination={destination}",
+                "-c", "destination.write(source.read())",
+            ]
+            result = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(destination.read_bytes(), payload)
+
+    def test_serial_xfer_with_client_streams(self):
+        serial_xfer = Path(pyexeproxy.__file__).parent.parent / "native-kvm" / "tools" / "serial" / "serial_xfer.py"
+        if not serial_xfer.exists():
+            self.skipTest("neighboring native-kvm serial_xfer.py is not available")
+        client = self.connect()
+        payload = bytes(range(256)) * 300
+        self.assertTrue(client.load_module(str(serial_xfer))["ok"])
+        setup = (
+            "import sys, types, io, struct, hashlib\n"
+            "sys.modules['serial'] = types.ModuleType('serial')\n"
+            "sys.modules['windows_serial'] = types.ModuleType('windows_serial')\n"
+            "import serial_xfer\n"
+            "payload = bytes(range(256)) * 300\n"
+            "serial_xfer.reset_remote_shell = lambda ser: None\n"
+            "serial_xfer.stage_remote_script = lambda ser, code: None\n"
+            "def marker(ser, prefix, timeout=10.0):\n"
+            "    if prefix == b'__XFER_READY__:': return prefix + str(len(payload)).encode()\n"
+            "    if prefix == b'__XFER_DONE__:': return prefix + hashlib.sha256(payload).hexdigest().encode()\n"
+            "    return prefix\n"
+            "serial_xfer.wait_for_marker = marker\n"
+            "class Serial:\n"
+            "    def __init__(self, data): self.data, self.writes = io.BytesIO(data), []\n"
+            "    def read(self, n): return self.data.read(n)\n"
+            "    def write(self, data): self.writes.append(data); return len(data)\n"
+            "    def flush(self): pass\n"
+        )
+        self.assertTrue(client.run_code(setup)["ok"])
+        source, destination = io.BytesIO(payload), io.BytesIO()
+        self.assertTrue(client.bind_stream("source", source, "read")["ok"])
+        self.assertTrue(client.bind_stream("destination", destination, "write")["ok"])
+        code = (
+            "ser = Serial(b'K' * 10)\n"
+            "serial_xfer.push_file(ser, source, '~/target.bin')\n"
+            "assert ser.writes[-1] == struct.pack('!I', 0)\n"
+            "assert b''.join(ser.writes[2:-1:2]) == payload\n"
+            "chunks = [payload[i:i + 65536] for i in range(0, len(payload), 65536)]\n"
+            "ser = Serial(b''.join(struct.pack('!I', len(c)) + c for c in chunks))\n"
+            "serial_xfer.pull_file(ser, '~/target.bin', destination)\n"
+        )
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            result = client.run_code(code)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(destination.getvalue(), payload)
+
+    def test_stream_disconnect_unblocks_daemon_and_stale_binding_fails(self):
+        first = self.connect()
+        self.assertTrue(first.set_daemon(name="stream-disconnect")["ok"])
+        self.assertTrue(first.bind_stream("source", io.BytesIO(b"data"), "read")["ok"])
+        first._send({"type": "exec", "id": "blocked", "source": "source.read(1)"})
+        request = first._recv()
+        self.assertEqual(request["type"], "stream_request")
+        first.close()
+        second = self.connect()
+        deadline = time.monotonic() + 5
+        while next(item for item in second.list_daemons()["daemons"]
+                   if item["name"] == "stream-disconnect")["attached"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(second.attach("stream-disconnect")["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = second.run_code("source.read(1)")
+        self.assertFalse(result["ok"])
+        self.assertIn("not bound", result["error"])
+        self.assertTrue(second.kill("stream-disconnect")["ok"])
+
+    def test_force_attach_cancels_pending_stream_operation(self):
+        first = self.connect()
+        self.assertTrue(first.set_daemon(name="stream-takeover")["ok"])
+        self.assertTrue(first.bind_stream("source", io.BytesIO(b"data"), "read")["ok"])
+        first._send({"type": "exec", "id": "blocked", "source": "source.read(1)"})
+        self.assertEqual(first._recv()["type"], "stream_request")
+        second = self.connect()
+        self.assertTrue(second.attach("stream-takeover", force=True)["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = second.run_code("value = 42")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(second.kill("stream-takeover")["ok"])
+
     def test_daemon_can_be_attached_and_killed(self):
         first = self.connect()
         self.assertTrue(first.run_code("value = 123")["ok"])
