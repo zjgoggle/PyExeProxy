@@ -232,12 +232,35 @@ class MemoryImporter(importlib.abc.MetaPathFinder, importlib.abc.InspectLoader):
         return self.install({name: (data, f"mem://{name.replace('.', '/')}.py", False)})
 
 
+class _BinaryOutStream(io.RawIOBase):
+    def __init__(self, worker, name):
+        self._worker = worker
+        self._name = name
+
+    def writable(self):
+        return True
+
+    def write(self, data):
+        if self.closed:
+            raise ValueError("I/O operation on closed file")
+        view = memoryview(data)
+        payload = view.tobytes()
+        if payload:
+            self._worker.send({
+                "type": "output", "id": self._worker.current_id, "stream": self._name,
+                "data": "[pyexeproxy] binary output requires an updated client\n",
+                "data_b64": base64.b64encode(payload).decode("ascii"),
+            })
+        return len(payload)
+
+
 class _OutStream(io.TextIOBase):
     """sys.stdout / sys.stderr replacement that forwards writes to the client."""
 
     def __init__(self, worker, name):
         self._worker = worker
         self._name = name
+        self.buffer = _BinaryOutStream(worker, name)
 
     @property
     def encoding(self):

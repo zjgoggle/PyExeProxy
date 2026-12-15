@@ -37,6 +37,24 @@ class FrameTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "frame too large"):
             pyexeproxy.read_frame(io.BytesIO(struct.pack(">I", pyexeproxy.MAX_FRAME + 1)))
 
+    def test_binary_output_reports_missing_local_buffer(self):
+        client = object.__new__(pyexeproxy_client.ProxyClient)
+        with contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(pyexeproxy_client.ProxyError, "does not support binary"):
+                client._dispatch({"type": "output", "stream": "stdout", "data_b64": "AA=="})
+
+    def test_binary_stream_supports_bytes_like_objects(self):
+        worker = mock.Mock()
+        worker.current_id = "test"
+        stream = pyexeproxy._BinaryOutStream(worker, "stdout")
+        self.assertEqual(stream.write(memoryview(b"\x00\xff")), 2)
+        self.assertEqual(worker.send.call_args.args[0]["data_b64"], "AP8=")
+        with self.assertRaises(TypeError):
+            stream.write("not bytes")
+        stream.close()
+        with self.assertRaises(ValueError):
+            stream.write(b"closed")
+
 
 class MemoryImporterTests(unittest.TestCase):
     def setUp(self):
@@ -143,6 +161,77 @@ class IntegrationTests(unittest.TestCase):
             self.assertTrue(client.repl_line("    print(name.upper())")["more"])
             self.assertFalse(client.repl_line("")["more"])
         self.assertEqual(output.getvalue(), "Name: Ada\nADA\n")
+
+    def test_interactive_prompts_and_commands(self):
+        client = self.connect()
+        lines = iter(("def greet(name):", "    return 'Hello, ' + name", "", "print(greet('Ada'))", "%quit"))
+        prompts = []
+
+        def read_line(prompt):
+            prompts.append(prompt)
+            return next(lines)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch("builtins.input", side_effect=read_line):
+                client.repl()
+        self.assertEqual(prompts, [
+            "remote>>> ", "remote... ", "remote... ", "remote>>> ", "remote>>> "
+        ])
+        self.assertEqual(output.getvalue(), "Hello, Ada\n")
+
+    def test_binary_output_preserves_bytes_and_stream_order(self):
+        client = self.connect()
+        stdout_bytes = io.BytesIO()
+        stderr_bytes = io.BytesIO()
+        stdout = io.TextIOWrapper(stdout_bytes, encoding="utf-8")
+        stderr = io.TextIOWrapper(stderr_bytes, encoding="utf-8")
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = client.run_code(
+                "import sys\n"
+                "print('before', end='')\n"
+                "sys.stdout.buffer.write(b'\\xe2')\n"
+                "sys.stdout.buffer.write(b'\\x82\\xac\\xff')\n"
+                "sys.stdout.buffer.flush()\n"
+                "print('after', end='')\n"
+                "sys.stderr.buffer.write(b'\\x00\\xff')\n"
+            )
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(stdout_bytes.getvalue(), b"before\xe2\x82\xac\xffafter")
+        self.assertEqual(stderr_bytes.getvalue(), b"\x00\xff")
+
+    def test_output_is_received_while_waiting_for_local_input(self):
+        client = self.connect()
+        output_seen = threading.Event()
+
+        class Output(io.BytesIO):
+            def write(self, data):
+                result = super().write(data)
+                if b"serial output" in self.getvalue():
+                    output_seen.set()
+                return result
+
+        output_bytes = Output()
+        output = io.TextIOWrapper(output_bytes, encoding="utf-8", newline="")
+
+        def delayed_input(prompt):
+            if not output_seen.wait(5):
+                raise AssertionError("remote output was blocked by local input")
+            return "hello"
+
+        source = (
+            "import sys, threading, time\n"
+            "def reader():\n"
+            "    time.sleep(0.2)\n"
+            "    sys.stdout.buffer.write(b'serial output')\n"
+            "threading.Thread(target=reader).start()\n"
+            "line = input()\n"
+            "print(':', line)\n"
+        )
+        with contextlib.redirect_stdout(output), mock.patch("builtins.input", side_effect=delayed_input):
+            result = client.run_code(source)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(output_bytes.getvalue(), b"serial output: hello\n")
 
     def test_traceback_excludes_proxy_frames(self):
         client = self.connect()

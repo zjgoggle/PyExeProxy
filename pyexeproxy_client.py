@@ -16,6 +16,7 @@ With no actions, an interactive REPL is started.
 
 import argparse
 import base64
+import collections
 import io
 import json
 import keyword
@@ -24,6 +25,7 @@ import shlex
 import socket
 import struct
 import sys
+import threading
 import time
 import tokenize
 import uuid
@@ -51,6 +53,7 @@ class ProxyClient:
         # Short timeout keeps Ctrl+C responsive (blocking recv is not interruptible on Windows).
         self.sock.settimeout(0.2)
         self._buf = bytearray()
+        self._pending = collections.deque()
         if token:
             self._send({"type": "auth", "token": token})
         hello = self._recv()
@@ -67,9 +70,11 @@ class ProxyClient:
         finally:
             self.sock.settimeout(0.2)
 
-    def _recv(self):
+    def _recv(self, stop=None):
         # Frames are only consumed once complete, so an interrupt never loses data.
         while True:
+            if stop is not None and stop.is_set():
+                return None
             if len(self._buf) >= HEADER.size:
                 (size,) = HEADER.unpack_from(self._buf)
                 end = HEADER.size + size
@@ -98,7 +103,7 @@ class ProxyClient:
         self._send(dict(msg, id=mid))
         while True:
             try:
-                reply = self._recv()
+                reply = self._pending.popleft() if self._pending else self._recv()
             except KeyboardInterrupt:
                 self._send({"type": "interrupt"})
                 continue
@@ -113,7 +118,15 @@ class ProxyClient:
         kind = msg.get("type")
         if kind == "output":
             stream = sys.stderr if msg.get("stream") == "stderr" else sys.stdout
-            stream.write(msg.get("data", ""))
+            if "data_b64" in msg:
+                data = base64.b64decode(msg["data_b64"], validate=True)
+                stream.flush()
+                if not hasattr(stream, "buffer"):
+                    raise ProxyError(f"local {msg.get('stream')} does not support binary output")
+                stream.buffer.write(data)
+                stream.buffer.flush()
+            else:
+                stream.write(msg.get("data", ""))
             stream.flush()
         elif kind == "input_request":
             self._answer_input(msg)
@@ -129,14 +142,39 @@ class ProxyClient:
 
     def _answer_input(self, msg):
         sys.stdout.flush()
+        stop = threading.Event()
+        errors = []
+
+        def receive_output():
+            try:
+                while True:
+                    reply = self._recv(stop)
+                    if reply is None:
+                        return
+                    if reply.get("type") != "output":
+                        self._pending.append(reply)
+                        return
+                    self._dispatch(reply)
+            except Exception as error:
+                errors.append(error)
+
+        receiver = threading.Thread(target=receive_output, daemon=True)
+        receiver.start()
         try:
-            line = input(msg.get("prompt") or "")
-        except EOFError:
-            self._send({"type": "stdin", "eof": True})
-        except KeyboardInterrupt:
-            self._send({"type": "interrupt"})
-        else:
-            self._send({"type": "stdin", "data": line + "\n"})
+            try:
+                line = input(msg.get("prompt") or "")
+            except EOFError:
+                response = {"type": "stdin", "eof": True}
+            except KeyboardInterrupt:
+                response = {"type": "interrupt"}
+            else:
+                response = {"type": "stdin", "data": line + "\n"}
+        finally:
+            stop.set()
+            receiver.join()
+        if errors:
+            raise errors[0]
+        self._send(response)
 
     # --- commands -----------------------------------------------------------
     def load_zip(self, path, name=None):
@@ -204,7 +242,7 @@ class ProxyClient:
         more = False
         while True:
             try:
-                line = input("... " if more else ">>> ")
+                line = input("remote... " if more else "remote>>> ")
             except EOFError:
                 print()
                 return

@@ -147,13 +147,13 @@ python pyexeproxy_client.py --attach job1 -i                     # REPL inside a
 python pyexeproxy_client.py --zip pkg.zip --script main.py -i    # run actions first, then REPL
 ```
 
-- **Prompt:** `>>>` / `...` work like the normal Python console, including multi-line blocks. Each line runs in the same `__main__` namespace as your scripts, so their variables and functions stay available.
-- **Output:** remote stdout and stderr are streamed to your terminal while the code runs.
+- **Prompt:** `remote>>>` marks a new command and `remote...` marks a continuation line. They work like the normal Python console prompts, including multi-line blocks, but distinguish the remote session from a local console. Each line runs in the same `__main__` namespace as your scripts, so their variables and functions stay available.
+- **Output:** remote stdout and stderr are streamed to your terminal while the code runs, including bytes written to `sys.stdout.buffer` and `sys.stderr.buffer`. The local output stream must support binary writes.
 - **Input:** when remote code calls `input()` or reads `sys.stdin`, the client asks you for input locally and sends it back. Ctrl+Z (Windows) or Ctrl+D sends end-of-input. This also works without `-i`, for example in a script run with `--script`.
-- **Ctrl+C:** interrupts the remote code that is running. At a `...` prompt it discards the unfinished block.
+- **Ctrl+C:** interrupts the remote code that is running. At a `remote...` prompt it discards the unfinished block.
 - **Leaving:** Ctrl+Z (Windows) / Ctrl+D or `%quit` disconnects. A daemon keeps running; a non-daemon worker is closed.
 
-Proxy commands at the `>>>` prompt (`%help` lists them):
+Proxy commands at the `remote>>>` prompt (`%help` lists them):
 
 | Command | Action |
 |---|---|
@@ -168,19 +168,19 @@ Proxy commands at the `>>>` prompt (`%help` lists them):
 Example session:
 
 ```
->>> %load mypkg.zip
+remote>>> %load mypkg.zip
 [pyexeproxy] loaded: mypkg, mypkg.core
->>> import mypkg
->>> for i in range(2):
-...     print(mypkg.greet(i))
-...
+remote>>> import mypkg
+remote>>> for i in range(2):
+remote...     print(mypkg.greet(i))
+remote...
 hello 0
 hello 1
->>> name = input("name? ")
+remote>>> name = input("name? ")
 name? bob
->>> %daemon job1
+remote>>> %daemon job1
 [pyexeproxy] daemon mode enabled: job1
->>> %quit
+remote>>> %quit
 ```
 
 ## Behaviour notes
@@ -211,5 +211,10 @@ Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binar
 | `hello` | `session`, `pid` |
 | `result` | `id`, `ok`, `error`, plus `modules` / `more` / `exit_code` / `name` / `daemons` |
 | `output` | `id`, `stream` (`stdout`/`stderr`), `data` |
+| `output` (binary) | `id`, `stream`, `data_b64` (base64 bytes), `data` (compatibility warning) |
 | `input_request` | `id` |
 | `notice`, `worker_exit`, `error` | info |
+
+Binary output requires updated server and client code. Older clients display a
+warning instead of the binary data. Bytes are passed through to the local
+stream; terminal rendering and character encoding depend on the terminal.
