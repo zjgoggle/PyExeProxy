@@ -55,7 +55,8 @@ class ProxyClient:
         self._buf = bytearray()
         self._pending = collections.deque()
         self._streams = {}
-        self._owned_streams = []
+        self._stream_names = {}
+        self._owned_streams = {}
         if token:
             self._send({"type": "auth", "token": token})
         hello = self._recv()
@@ -66,11 +67,15 @@ class ProxyClient:
     # --- transport ----------------------------------------------------------
     def _send(self, msg):
         payload = json.dumps(msg, separators=(",", ":")).encode("utf-8")
-        self.sock.settimeout(None)
         try:
-            self.sock.sendall(HEADER.pack(len(payload)) + payload)
-        finally:
-            self.sock.settimeout(0.2)
+            self.sock.settimeout(None)
+            try:
+                self.sock.sendall(HEADER.pack(len(payload)) + payload)
+            finally:
+                self.sock.settimeout(0.2)
+        except OSError:
+            self.close()
+            raise
 
     def _recv(self, stop=None):
         # Frames are only consumed once complete, so an interrupt never loses data.
@@ -88,7 +93,11 @@ class ProxyClient:
                 chunk = self.sock.recv(65536)
             except socket.timeout:
                 continue
+            except OSError:
+                self.close()
+                raise
             if not chunk:
+                self.close()
                 raise ConnectionError("connection closed by proxy")
             self._buf += chunk
 
@@ -97,14 +106,22 @@ class ProxyClient:
             self.sock.close()
         except OSError:
             pass
+        self._release_streams(list(self._streams))
+
+    def _release_streams(self, stream_ids):
         errors = []
-        for stream in self._owned_streams:
+        for stream_id in stream_ids:
+            self._streams.pop(stream_id, None)
+            for name, bound_id in list(self._stream_names.items()):
+                if bound_id == stream_id:
+                    del self._stream_names[name]
+            stream = self._owned_streams.pop(stream_id, None)
+            if stream is None:
+                continue
             try:
                 stream.close()
             except OSError as error:
                 errors.append(error)
-        self._owned_streams.clear()
-        self._streams.clear()
         if errors:
             raise ProxyError(f"failed to close client stream: {errors[0]}")
 
@@ -144,12 +161,15 @@ class ProxyClient:
             self._answer_input(msg)
         elif kind == "stream_request":
             self._answer_stream(msg)
+        elif kind == "stream_release":
+            self._release_streams([msg.get("stream_id")])
         elif kind == "result":
             if not msg.get("ok"):
                 _note(f"an earlier command failed: {msg.get('error')}")
         elif kind == "notice":
             _note(msg.get("message"))
         elif kind == "worker_exit":
+            self._release_streams(list(self._streams))
             _note(f"worker {msg.get('session')} exited with code {msg.get('code')}")
         elif kind == "error":
             _note(f"error: {msg.get('error')}")
@@ -165,7 +185,7 @@ class ProxyClient:
                     reply = self._recv(stop)
                     if reply is None:
                         return
-                    if reply.get("type") not in ("output", "stream_request"):
+                    if reply.get("type") not in ("output", "stream_request", "stream_release"):
                         self._pending.append(reply)
                         return
                     self._dispatch(reply)
@@ -255,6 +275,8 @@ class ProxyClient:
             raise
         if not result.get("ok"):
             del self._streams[stream_id]
+        else:
+            self._stream_names[name] = stream_id
         return result
 
     def bind_file(self, name, path, mode):
@@ -270,10 +292,14 @@ class ProxyClient:
             stream.close()
             raise
         if result.get("ok"):
-            self._owned_streams.append(stream)
+            self._owned_streams[self._stream_names[name]] = stream
         else:
             stream.close()
         return result
+
+    def unbind_stream(self, name):
+        """Release a binding without closing caller-owned objects."""
+        return self.request({"type": "unbind_stream", "name": name})
 
     def load_zip(self, path, name=None):
         with open(path, "rb") as f:
@@ -329,7 +355,10 @@ class ProxyClient:
         return self.request({"type": "list"})
 
     def attach(self, name, force=False):
-        return self.request({"type": "attach", "name": name, "force": force})
+        result = self.request({"type": "attach", "name": name, "force": force})
+        if result.get("ok") and result.get("switched"):
+            self._release_streams(list(self._streams))
+        return result
 
     def kill(self, name):
         return self.request({"type": "kill", "name": name})
@@ -392,9 +421,11 @@ class ProxyClient:
                 report("script", self.run_script(args[0]))
             elif cmd == "reset":
                 report("reset", self.reset())
+            elif cmd == "unbind" and len(args) == 1:
+                report("unbind", self.unbind_stream(args[0]))
             else:
                 _note(f"unknown or incomplete command: %{line}  (see %help)")
-        except OSError as e:
+        except (OSError, ProxyError) as e:
             _note(str(e))
         return None
 
@@ -407,6 +438,7 @@ REPL_HELP = """Proxy commands (at the primary prompt):
   %kill NAME             kill a daemon
   %load PATH [NAME]      load a .zip package or .py module into memory
   %run PATH              run a local script file remotely
+  %unbind NAME           release a client stream binding
   %reset                 clear the __main__ namespace
   %quit                  disconnect"""
 
@@ -502,6 +534,8 @@ def main():
                      help="bind a local binary file as a readable remote stream")
     act.add_argument("--client-write", metavar="NAME=PATH", action=_Ordered,
                      help="bind a local binary file as a writable remote stream (truncates PATH)")
+    act.add_argument("--client-unbind", metavar="NAME", action=_Ordered,
+                     help="release a client stream binding")
     act.add_argument("--reset", nargs=0, action=_Ordered, help="clear the __main__ namespace")
     act.add_argument("--list", nargs=0, action=_Ordered, help="list running daemons")
     act.add_argument("--kill", metavar="NAME", action=_Ordered, help="kill a daemon")
@@ -542,6 +576,8 @@ def main():
                 if not separator or not path:
                     raise ValueError(f"--{action.replace('_', '-')} requires NAME=PATH")
                 res = client.bind_file(name, path, "read" if action == "client_read" else "write")
+            elif action == "client_unbind":
+                res = client.unbind_stream(value)
             elif action == "reset":
                 res = client.reset()
             elif action == "list":

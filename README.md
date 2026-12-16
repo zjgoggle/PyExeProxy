@@ -175,7 +175,23 @@ filename rather than relying on a filename inferred from a local path.
 `--client-write` opens and **truncates** the destination when the binding
 action runs, even if a later command fails. A failed transfer can leave an empty
 or partial file. Parent directories must already exist. Files opened by these
-options are closed when the client exits.
+options are closed when their bindings are released or the client exits.
+
+Bindings remain usable across commands until released. Use
+`--client-unbind NAME` as an ordered action, `%unbind NAME` in the REPL, or
+`client.unbind_stream("NAME")` in Python to release one explicitly:
+
+```powershell
+python .\pyexeproxy_client.py --attach testcom --client-write destination_stream=a-README.md -c "serial_xfer.pull_file(ser, '~/tmp/README.md', destination_stream)" --client-unbind destination_stream
+```
+
+Rebinding a name releases its previous stream. Resetting the remote namespace,
+switching sessions, disconnecting, or a daemon takeover releases the old
+bindings too. Releasing a binding removes its original variable only if it
+still refers to the bound stream; a value assigned to that name later is left
+alone. Other references to the old proxy become closed and cannot be used.
+Client-owned files are closed, but objects passed to `bind_stream` remain the
+caller's responsibility.
 
 Python clients can instead bind their own binary file-like object or socket:
 
@@ -209,11 +225,11 @@ destination is not automatically shut down. Operations are synchronous, so
 set appropriate socket timeouts and do not rely on simultaneous full-duplex
 I/O over one binding.
 
-Bindings belong to the current client connection and remote namespace. A
-daemon can retain an old variable after disconnect, but it no longer has access
-to the former client's stream; bind a new stream after attaching. Resetting the
-namespace also removes the variables. Disconnecting during an operation
-causes the remote operation to fail; transfers are not resumed automatically.
+Bindings belong to the current client connection and remote namespace. After
+disconnect or takeover, the daemon removes old bindings as soon as the current
+worker command finishes; it cannot safely remove names while that command is
+running. A pending stream operation fails on disconnect, and transfers are not
+resumed automatically. Bind new streams after attaching.
 Stream requests are served while the client is waiting for a proxy command or
 input, not while it is idle at the REPL prompt or disconnected.
 
@@ -243,6 +259,7 @@ Proxy commands at the `remote>>>` prompt (`%help` lists them):
 | `%attach NAME [force]` | Switch to another daemon |
 | `%list` / `%kill NAME` | List daemons or kill one |
 | `%reset` | Clear `__main__` |
+| `%unbind NAME` | Release a client stream binding |
 | `%quit` | Disconnect |
 
 Example session:
@@ -282,6 +299,7 @@ Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binar
 | `exec` | `id`, `source`, `filename`, `fresh` |
 | `repl` | `id`, `source` (one line) or `reset` |
 | `bind_stream` | `id`, remote variable `name`, opaque `stream_id`, `mode` (`read`/`write`) |
+| `unbind_stream` | `id`, remote variable `name` |
 | `stream_response` | `request_id`, `ok`, optional `data` (b64) or `error` |
 | `stdin` | `data` or `eof: true` |
 | `interrupt` | – |
@@ -296,6 +314,7 @@ Every frame is a 4-byte big-endian length followed by a UTF-8 JSON object. Binar
 | `output` (binary) | `id`, `stream`, `data_b64` (base64 bytes), `data` (compatibility warning) |
 | `input_request` | `id` |
 | `stream_request` | `request_id`, `stream_id`, `operation` (`read`/`write`/`flush`), `size` or `data` (b64) |
+| `stream_release` | `stream_id` |
 | `notice`, `worker_exit`, `error` | info |
 
 Binary output requires updated server and client code. Older clients display a

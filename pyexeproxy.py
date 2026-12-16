@@ -360,8 +360,14 @@ class _ClientStream:
         self._worker = worker
         self._stream_id = stream_id
         self._mode = mode
+        self.closed = False
+
+    def _check_open(self):
+        if self.closed:
+            raise ValueError("I/O operation on unbound client stream")
 
     def read(self, size=-1):
+        self._check_open()
         if self._mode != "read":
             raise io.UnsupportedOperation("stream is not readable")
         if not isinstance(size, int):
@@ -385,6 +391,7 @@ class _ClientStream:
         return b"".join(chunks)
 
     def write(self, data):
+        self._check_open()
         if self._mode != "write":
             raise io.UnsupportedOperation("stream is not writable")
         data = memoryview(data).tobytes()
@@ -398,6 +405,7 @@ class _ClientStream:
         self.write(data)
 
     def flush(self):
+        self._check_open()
         if self._mode == "write":
             self._worker.stream_request(self._stream_id, "flush")
 
@@ -411,6 +419,7 @@ class Worker:
         self.stdin = queue.Queue()
         self._stream_lock = threading.Lock()
         self._stream_pending = {}
+        self._stream_bindings = {}
         self.current_id = None
         self.busy = False
         self.importer = MemoryImporter()
@@ -427,6 +436,7 @@ class Worker:
             "repl": self.cmd_repl,
             "ping": lambda msg: {"ok": True},
             "bind_stream": self.cmd_bind_stream,
+            "unbind_stream": self.cmd_unbind_stream,
         }
 
     def send(self, msg):
@@ -439,12 +449,24 @@ class Worker:
             os._exit(1)  # server is gone
 
     def reset_main(self):
+        self._release_streams()
         mod = types.ModuleType("__main__")
         mod.__builtins__ = builtins
         sys.modules["__main__"] = mod
         self.main = mod
         self.console.locals = mod.__dict__
         self.console.resetbuffer()
+
+    def _release_streams(self, name=None):
+        names = list(self._stream_bindings) if name is None else [name]
+        for key in names:
+            stream = self._stream_bindings.pop(key, None)
+            if stream is None:
+                continue
+            stream.closed = True
+            if self.main.__dict__.get(key) is stream:
+                del self.main.__dict__[key]
+            self.send({"type": "stream_release", "stream_id": stream._stream_id})
 
     def wait_stdin(self):
         # Poll so that KeyboardInterrupt from interrupt_main() is delivered.
@@ -502,6 +524,7 @@ class Worker:
                 with self._stream_lock:
                     for replies in self._stream_pending.values():
                         replies.put({"ok": False, "error": "client disconnected during stream operation"})
+                self.commands.put({"type": "_cleanup_streams"})
             elif kind == "interrupt":
                 if self.busy:
                     import _thread
@@ -516,7 +539,17 @@ class Worker:
             raise ValueError(f"invalid stream variable name {name!r}")
         if not isinstance(stream_id, str) or not stream_id or mode not in ("read", "write"):
             raise ValueError("invalid client stream binding")
-        self.main.__dict__[name] = _ClientStream(self, stream_id, mode)
+        self._release_streams(name)
+        stream = _ClientStream(self, stream_id, mode)
+        self._stream_bindings[name] = stream
+        self.main.__dict__[name] = stream
+        return {"ok": True}
+
+    def cmd_unbind_stream(self, msg):
+        name = msg.get("name")
+        if not isinstance(name, str) or name not in self._stream_bindings:
+            raise ValueError(f"no client stream bound as {name!r}")
+        self._release_streams(name)
         return {"ok": True}
 
     def cmd_load_zip(self, msg):
@@ -603,7 +636,11 @@ class Worker:
         self.send({"type": "ready", "pid": os.getpid()})
         while True:
             try:
-                self.dispatch(self._next_command())
+                msg = self._next_command()
+                if msg.get("type") == "_cleanup_streams":
+                    self._release_streams()
+                else:
+                    self.dispatch(msg)
             except KeyboardInterrupt:
                 continue  # stray interrupt while idle
 
@@ -728,6 +765,8 @@ class Session:
                                          "ok": False, "error": "no client attached for stream operation"})
                 except (OSError, ValueError) as error:
                     log.warning("cannot report client stream failure: %s", error)
+                return
+            if msg.get("type") == "stream_release":
                 return
             if self.daemon:
                 self.backlog.append(msg)
@@ -952,7 +991,7 @@ class ProxyServer:
             _reply(conn, mid, False, error=f"no daemon named {name!r}")
             return session
         if target is session:
-            _reply(conn, mid, name=name)
+            _reply(conn, mid, name=name, switched=False)
             return session
         with target.lock:
             prev = target.conn
@@ -962,7 +1001,7 @@ class ProxyServer:
             session.detach(conn)
             if not session.daemon:
                 session.terminate()
-            _reply(conn, mid, name=name, pid=target.proc.pid)
+            _reply(conn, mid, name=name, pid=target.proc.pid, switched=True)
             target.attach(conn)
         if prev is not None and prev is not conn:
             prev.send({"type": "notice", "message": f"daemon {name!r} was taken over by another client"})

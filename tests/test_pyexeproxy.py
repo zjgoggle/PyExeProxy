@@ -459,7 +459,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertTrue(result["ok"], result)
         self.assertEqual(destination.getvalue(), payload)
 
-    def test_stream_disconnect_unblocks_daemon_and_stale_binding_fails(self):
+    def test_stream_disconnect_unblocks_daemon_and_removes_binding(self):
         first = self.connect()
         self.assertTrue(first.set_daemon(name="stream-disconnect")["ok"])
         self.assertTrue(first.bind_stream("source", io.BytesIO(b"data"), "read")["ok"])
@@ -473,11 +473,86 @@ class IntegrationTests(unittest.TestCase):
                    if item["name"] == "stream-disconnect")["attached"] and time.monotonic() < deadline:
             time.sleep(0.01)
         self.assertTrue(second.attach("stream-disconnect")["ok"])
-        with contextlib.redirect_stderr(io.StringIO()):
-            result = second.run_code("source.read(1)")
-        self.assertFalse(result["ok"])
-        self.assertIn("not bound", result["error"])
+        result = second.run_code("assert 'source' not in globals()")
+        self.assertTrue(result["ok"], result)
         self.assertTrue(second.kill("stream-disconnect")["ok"])
+
+    def test_unbind_rebind_and_reset_release_streams(self):
+        client = self.connect()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "source.bin"
+            path.write_bytes(b"abc")
+            self.assertTrue(client.bind_file("source", path, "read")["ok"])
+            owned = next(iter(client._owned_streams.values()))
+            self.assertTrue(client.run_code("old = source")["ok"])
+            caller_stream = io.BytesIO(b"new")
+            self.assertTrue(client.bind_stream("source", caller_stream, "read")["ok"])
+            self.assertTrue(owned.closed)
+            self.assertEqual(len(client._streams), 1)
+            self.assertTrue(client.run_code(
+                "assert old.closed\nassert source.read() == b'new'"
+            )["ok"])
+            self.assertTrue(client.unbind_stream("source")["ok"])
+            self.assertFalse(caller_stream.closed)
+            self.assertEqual(len(client._streams), 0)
+            self.assertTrue(client.run_code("assert 'source' not in globals()")["ok"])
+            self.assertTrue(client.bind_file("source", path, "read")["ok"])
+            owned = next(iter(client._owned_streams.values()))
+            self.assertTrue(client.reset()["ok"])
+            self.assertTrue(owned.closed)
+            self.assertEqual(len(client._streams), 0)
+
+    def test_fresh_execution_failure_releases_stream(self):
+        client = self.connect()
+        source = io.BytesIO(b"data")
+        self.assertTrue(client.bind_stream("source", source, "read")["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = client.run_code("raise RuntimeError('failed')", fresh=True)
+        self.assertFalse(result["ok"])
+        self.assertEqual(client._streams, {})
+        self.assertFalse(source.closed)
+
+    def test_unbind_preserves_reassigned_global(self):
+        client = self.connect()
+        self.assertTrue(client.bind_stream("source", io.BytesIO(b""), "read")["ok"])
+        self.assertTrue(client.run_code("old = source; source = 42")["ok"])
+        self.assertTrue(client.unbind_stream("source")["ok"])
+        self.assertTrue(client.run_code("assert source == 42 and old.closed")["ok"])
+        self.assertFalse(client.unbind_stream("source")["ok"])
+
+    def test_attach_releases_old_session_bindings_but_not_same_session(self):
+        client = self.connect()
+        self.assertTrue(client.set_daemon(name="stream-old")["ok"])
+        self.assertTrue(client.bind_stream("source", io.BytesIO(b"data"), "read")["ok"])
+        self.assertTrue(client.attach("stream-old")["ok"])
+        self.assertEqual(len(client._streams), 1)
+        other = self.connect()
+        self.assertTrue(other.set_daemon(name="stream-new")["ok"])
+        other.close()
+        deadline = time.monotonic() + 5
+        while next(item for item in client.list_daemons()["daemons"]
+                   if item["name"] == "stream-new")["attached"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(client.attach("stream-new")["ok"])
+        self.assertEqual(len(client._streams), 0)
+        old = self.connect()
+        self.assertTrue(old.attach("stream-old")["ok"])
+        self.assertTrue(old.run_code("assert 'source' not in globals()")["ok"])
+        self.assertTrue(old.kill("stream-old")["ok"])
+        self.assertTrue(client.kill("stream-new")["ok"])
+
+    def test_client_unbind_command_line(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output.bin"
+            command = [
+                sys.executable, str(Path(pyexeproxy_client.__file__)),
+                f"127.0.0.1:{self.port}", "--token", "test-secret",
+                "--client-write", f"output={path}", "-c", "output.write(b'abc')",
+                "--client-unbind", "output", "-c", "assert 'output' not in globals()",
+            ]
+            result = subprocess.run(command, capture_output=True, timeout=15)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(path.read_bytes(), b"abc")
 
     def test_force_attach_cancels_pending_stream_operation(self):
         first = self.connect()
@@ -490,7 +565,27 @@ class IntegrationTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             result = second.run_code("value = 42")
         self.assertTrue(result["ok"], result)
+        self.assertTrue(second.run_code("assert 'source' not in globals()")["ok"])
         self.assertTrue(second.kill("stream-takeover")["ok"])
+
+    def test_disconnect_preserves_reassigned_global_and_invalidates_alias(self):
+        first = self.connect()
+        self.assertTrue(first.set_daemon(name="stream-alias")["ok"])
+        self.assertTrue(first.bind_stream("source", io.BytesIO(b"data"), "read")["ok"])
+        self.assertTrue(first.run_code("alias = source; source = 42")["ok"])
+        first.close()
+        second = self.connect()
+        deadline = time.monotonic() + 5
+        while next(item for item in second.list_daemons()["daemons"]
+                   if item["name"] == "stream-alias")["attached"] and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(second.attach("stream-alias")["ok"])
+        self.assertTrue(second.run_code("assert source == 42 and alias.closed")["ok"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = second.run_code("alias.read(1)")
+        self.assertFalse(result["ok"])
+        self.assertIn("unbound", result["error"])
+        self.assertTrue(second.kill("stream-alias")["ok"])
 
     def test_daemon_can_be_attached_and_killed(self):
         first = self.connect()
